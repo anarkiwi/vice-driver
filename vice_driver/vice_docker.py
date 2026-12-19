@@ -42,9 +42,11 @@ LOOPBACK = ("127.0.0.1", "localhost", "::1")
 DRIVE_TYPE = {"1541": 1541, "1571": 1571, "1581": 1581}
 DRIVE_UNITS = (8, 9, 10, 11)
 
-# Container-side directories for drive images and the optional workdir.
+# Container-side directories for drive images, the optional workdir and the
+# emulator's HOME, a tmpfs private to the container.
 DRIVE_DIR = "/vice/drive{unit}"
 WORKDIR = "/vice/work"
+HOME = "/vice/home"
 
 
 class ViceContainerError(RuntimeError):
@@ -122,7 +124,7 @@ class ViceContainer:
     publish_address: Optional[str] = None
     # docker --network: the client reaches the container by name on it, unpublished.
     network: Optional[str] = None
-    # Existing host directory mounted read-write as the emulator's HOME.
+    # Existing host directory mounted read-write at WORKDIR for the caller's files.
     workdir: Optional[str] = None
     # subprocess.run stand-in for every docker call; None: subprocess.run.
     runner: Optional[Callable[..., Any]] = None
@@ -286,8 +288,7 @@ class ViceContainer:
             self.name,  # type: ignore[list-item]
             *self._publish_args(),
         ]
-        if self.workdir is not None:
-            cmd += ["-e", f"HOME={WORKDIR}"]
+        cmd += ["--tmpfs", HOME, "-e", f"HOME={HOME}"]
         if self.entrypoint is not None:
             cmd += ["--entrypoint", self.entrypoint]
         for m in [*self.mounts, *bench]:

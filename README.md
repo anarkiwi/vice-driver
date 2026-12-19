@@ -126,9 +126,15 @@ with Vice({8: ("1581", "/scratch/me/repo/build/disk.d81")}, machine="x128") as v
 | `binmon_port=None` | publish on a port Docker picks, read back with `docker port` |
 | `binmon_host`, `$VICE_DRIVER_HOST` | host to connect to (default 127.0.0.1) |
 | `network` | `--network NAME`; connect by container name, nothing published |
-| `workdir` | an existing directory mounted as the emulator's HOME |
+| `workdir` | an existing directory mounted read-write at `/vice/work` for the caller's files |
 
 Image and workdir paths are host paths Docker can bind; they must exist.
+The emulator's HOME (its `.config` and `.cache`) is a tmpfs inside the
+container, so nothing it writes there reaches the host.
+
+An exec checkpoint at the address the PC was set to before resuming is not
+hit by the instruction resumed at: VICE checks checkpoints from the next
+instruction on.
 `close()` quits the emulator, which writes the images back, then stops the
 container.
 

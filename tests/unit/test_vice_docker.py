@@ -425,13 +425,15 @@ def test_drive_image_path_needs_an_image() -> None:
 
 
 @pytest.mark.usefixtures("docker_on_path")
-def test_workdir_must_exist_and_becomes_home(tmp_path: Any) -> None:
+def test_workdir_must_exist_and_home_stays_in_the_container(tmp_path: Any) -> None:
     docker = FakeDocker()
     with pytest.raises(ViceContainerError, match="workdir"):
         ViceContainer(workdir=str(tmp_path / "missing"), runner=docker).start()
     ViceContainer(workdir=str(tmp_path), runner=docker).start()
     run = docker.run_cmd()
-    assert f"{tmp_path}:/vice/work:rw" in run and _flag(run, "-e") == "HOME=/vice/work"
+    assert f"{tmp_path}:/vice/work:rw" in run
+    assert _flag(run, "--tmpfs") == "/vice/home" and _flag(run, "-e") == "HOME=/vice/home"
+    assert not any(a.startswith("HOME=/vice/work") for a in run)
 
 
 @pytest.mark.usefixtures("docker_on_path")
