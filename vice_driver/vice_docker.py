@@ -29,9 +29,22 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Callable, Optional
 
 log = logging.getLogger(__name__)
+
+# Env override of the host the client connects to for a published binmon port.
+HOST_ENV = "VICE_DRIVER_HOST"
+DEFAULT_HOST = "127.0.0.1"
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+# VICE -driveNtype value of each drive model.
+DRIVE_TYPE = {"1541": 1541, "1571": 1571, "1581": 1581}
+DRIVE_UNITS = (8, 9, 10, 11)
+
+# Container-side directories for drive images and the optional workdir.
+DRIVE_DIR = "/vice/drive{unit}"
+WORKDIR = "/vice/work"
 
 
 class ViceContainerError(RuntimeError):
@@ -62,7 +75,8 @@ class ViceContainer:
     # own ENTRYPOINT (the Xvfb wrapper). Set to ``"x64sc"`` to drive an
     # image such as ``anarkiwi/headlessvice`` whose entrypoint is a shell.
     entrypoint: Optional[str] = None
-    binmon_port: int = 6502
+    # Host port to publish binmon on; None: one Docker picks, read back after start.
+    binmon_port: Optional[int] = 6502
     container_binmon_port: int = 6502
     autostart: Optional[str] = None  # container-side path of disk/PRG to autostart
     extra_args: list[str] = field(default_factory=list)
@@ -93,6 +107,26 @@ class ViceContainer:
     # what VICE wrote to the SID register space.
     sounddev: str = "dummy"
     sounddump_path: Optional[str] = None
+    # Units 8..11 as {unit: (model, host image path or None)}. When set, every
+    # unit gets -driveNtype (0: off); a model adds true drive emulation, no idle
+    # method and the image, mounted read-write so the emulator's writes reach it.
+    drives: dict[int, tuple[Optional[str], Optional[str]]] = field(default_factory=dict)
+    history_lines: Optional[int] = None  # -monchislines N (CPU history depth)
+    seed: Optional[int] = None  # -seed N
+    sound: bool = True  # False: +sound
+    logcolorize: Optional[bool] = None  # False: +logcolorize, True: -logcolorize
+    # Host the client connects to; None: $VICE_DRIVER_HOST, else 127.0.0.1.
+    binmon_host: Optional[str] = None
+    # Host address the binmon port is published on; None: 127.0.0.1 when the
+    # connect host is loopback, else 0.0.0.0 (the client is a sibling container).
+    publish_address: Optional[str] = None
+    # docker --network: the client reaches the container by name on it, unpublished.
+    network: Optional[str] = None
+    # Existing host directory mounted read-write as the emulator's HOME.
+    workdir: Optional[str] = None
+    # subprocess.run stand-in for every docker call; None: subprocess.run.
+    runner: Optional[Callable[..., Any]] = None
+    published_port: Optional[int] = None
 
     def __post_init__(self):
         if self.name is None:
@@ -136,11 +170,100 @@ class ViceContainer:
             ]
             if self.sid_extras >= 2:
                 args += ["-sid3address", f"0x{self.sid3_address:04x}"]
+        args += self._bench_args()
         if self.autostart is not None:
             args += ["-autostart", self.autostart]
         if self.extra_args:
             args += list(self.extra_args)
         return args
+
+    def _bench_args(self) -> list[str]:
+        """The history, seed, sound, log and per-unit drive flags."""
+        args: list[str] = []
+        if self.logcolorize is not None:
+            args.append("-logcolorize" if self.logcolorize else "+logcolorize")
+        if not self.sound:
+            args.append("+sound")
+        if self.seed is not None:
+            args += ["-seed", str(self.seed)]
+        if self.history_lines is not None:
+            args += ["-monchislines", str(self.history_lines)]
+        if not self.drives:
+            return args
+        for unit in DRIVE_UNITS:
+            model, image = self.drives.get(unit, (None, None))
+            args += [f"-drive{unit}type", str(DRIVE_TYPE[model] if model else 0)]
+            if model:
+                args += [f"-drive{unit}truedrive", f"-drive{unit}idle", "0"]
+                if image is not None:
+                    args += [f"-{unit}", self.drive_image_path(unit)]
+        return args
+
+    def drive_image_path(self, unit: int) -> str:
+        """The container-side path of unit's image."""
+        image = self.drives[unit][1]
+        if image is None:
+            raise ViceContainerError(f"unit {unit} has no image")
+        return f"{DRIVE_DIR.format(unit=unit)}/{os.path.basename(image)}"
+
+    def bench_mounts(self) -> list[DiskMount]:
+        """Read-write mounts of the drive images and the workdir, which must exist:
+        a missing bind source would be created by the docker daemon, as root."""
+        out: list[DiskMount] = []
+        for unit in sorted(self.drives):
+            if unit not in DRIVE_UNITS:
+                raise ViceContainerError(f"unit {unit} is not 8..11")
+            model, image = self.drives[unit]
+            if model is not None and model not in DRIVE_TYPE:
+                raise ViceContainerError(f"unknown drive model {model!r}")
+            if model and image is not None:
+                if not os.path.isfile(image):
+                    raise ViceContainerError(f"drive {unit} image {image} does not exist")
+                out.append(DiskMount(str(image), self.drive_image_path(unit)))
+        if self.workdir is not None:
+            if not os.path.isdir(self.workdir):
+                raise ViceContainerError(f"workdir {self.workdir} does not exist")
+            out.append(DiskMount(self.workdir, WORKDIR))
+        return out
+
+    def _run(self, cmd: list[str], **kwargs: Any) -> Any:
+        """Run a docker command through ``runner`` (default subprocess.run)."""
+        run: Callable[..., Any] = self.runner or subprocess.run
+        return run(cmd, **({"check": False} | kwargs))
+
+    def binmon_address(self) -> tuple[str, int]:
+        """The (host, port) a client connects to for binmon."""
+        if self.network is not None:
+            return str(self.name), self.container_binmon_port
+        host = self.binmon_host or os.environ.get(HOST_ENV) or DEFAULT_HOST
+        port = self.binmon_port if self.binmon_port is not None else self.published_port
+        if port is None:
+            raise ViceContainerError("binmon port not known before start()")
+        return host, port
+
+    def _publish_args(self) -> list[str]:
+        if self.network is not None:
+            return ["--network", self.network]
+        if self.binmon_port is not None:
+            return ["-p", f"{self.binmon_port}:{self.container_binmon_port}"]
+        address = self.publish_address
+        if address is None:
+            host = self.binmon_host or os.environ.get(HOST_ENV) or DEFAULT_HOST
+            address = "127.0.0.1" if host in LOOPBACK else "0.0.0.0"
+        return ["-p", f"{address}::{self.container_binmon_port}"]
+
+    def _read_published_port(self) -> int:
+        """The host port Docker published the binmon port on (``docker port``)."""
+        r = self._run(
+            [self.docker_bin, "port", str(self.container_id), f"{self.container_binmon_port}/tcp"],
+            capture_output=True,
+            text=True,
+        )
+        for line in (r.stdout or "").splitlines():
+            port = line.strip().rsplit(":", 1)[-1]
+            if port.isdigit():
+                return int(port)
+        raise ViceContainerError(f"docker port gave no binmon port: {(r.stderr or r.stdout)!r}")
 
     # ---- lifecycle ------------------------------------------------------
 
@@ -150,8 +273,9 @@ class ViceContainer:
         if shutil.which(self.docker_bin) is None:
             raise ViceContainerError(f"docker binary {self.docker_bin!r} not on PATH")
 
+        bench = self.bench_mounts()
         if self.pull:
-            subprocess.run([self.docker_bin, "pull", self.image], check=True)
+            self._run([self.docker_bin, "pull", self.image], check=True)
 
         cmd: list[str] = [
             self.docker_bin,
@@ -160,12 +284,13 @@ class ViceContainer:
             "--rm",
             "--name",
             self.name,  # type: ignore[list-item]
-            "-p",
-            f"{self.binmon_port}:{self.container_binmon_port}",
+            *self._publish_args(),
         ]
+        if self.workdir is not None:
+            cmd += ["-e", f"HOME={WORKDIR}"]
         if self.entrypoint is not None:
             cmd += ["--entrypoint", self.entrypoint]
-        for m in self.mounts:
+        for m in [*self.mounts, *bench]:
             cmd += m.docker_arg()
         cmd += [self.image]
         # The image's own ENTRYPOINT (the Xvfb wrapper) execs its argv, so
@@ -177,28 +302,50 @@ class ViceContainer:
 
         log.info("starting container: %s", " ".join(cmd))
         try:
-            cid = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+            cid = self._run(cmd, check=True, capture_output=True, text=True).stdout.strip()
         except subprocess.CalledProcessError as e:
             raise ViceContainerError(f"docker run failed: {e.stderr.strip() or e.stdout}") from e
         self.container_id = cid
         log.info("container id: %s", cid)
+        if self.network is None and self.binmon_port is None:
+            try:
+                self.published_port = self._read_published_port()
+            except ViceContainerError:
+                self.stop()
+                raise
 
     def stop(self, timeout: int = 5) -> None:
         if self.container_id is None:
             return
         try:
-            subprocess.run(
+            self._run(
                 [self.docker_bin, "stop", "-t", str(timeout), self.container_id],
                 check=False,
                 capture_output=True,
             )
         finally:
             self.container_id = None
+            self.published_port = None
+
+    def wait(self, timeout: float = 30.0) -> bool:
+        """Wait for the container to exit on its own; False if it still runs."""
+        if self.container_id is None:
+            return True
+        try:
+            r = self._run(
+                [self.docker_bin, "wait", self.container_id],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return False
+        return r.returncode == 0 or "No such container" in (r.stderr or "")
 
     def is_running(self) -> bool:
         if self.container_id is None:
             return False
-        r = subprocess.run(
+        r = self._run(
             [self.docker_bin, "inspect", "-f", "{{.State.Running}}", self.container_id],
             capture_output=True,
             text=True,
@@ -208,7 +355,7 @@ class ViceContainer:
     def logs(self) -> str:
         if self.container_id is None:
             return ""
-        r = subprocess.run(
+        r = self._run(
             [self.docker_bin, "logs", self.container_id],
             capture_output=True,
             text=True,

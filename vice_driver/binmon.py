@@ -12,6 +12,7 @@ via the on_event callback.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import socket
 import struct
@@ -101,7 +102,35 @@ MEMSPACE_DRIVE9 = 2
 MEMSPACE_DRIVE10 = 3
 MEMSPACE_DRIVE11 = 4
 
+# CPUHISTORY_GET returns at most this many instructions.
+HISTORY_MAX = 0xFFFF
+
+EVENT_REQ_ID = 0xFFFFFFFF
+CHECKPOINT_INFO = 0x11
+
 ERR_OK = 0x00
+
+# RESOURCE_SET value types.
+RESOURCE_STRING = 0x00
+RESOURCE_INT = 0x01
+
+
+def _counted(text: str | bytes) -> bytes:
+    """``text`` (ASCII if a str) prefixed with its u8 length."""
+    raw = text.encode("ascii") if isinstance(text, str) else bytes(text)
+    return bytes([len(raw)]) + raw
+
+
+def _path_field(path: str, empty_ok: bool) -> bytes:
+    """A u8-length-prefixed ASCII path of at most 255 bytes, empty only if ``empty_ok``."""
+    raw = path.encode("ascii")
+    if len(raw) > 255:
+        raise BinmonError(
+            "path too long (255 bytes max)" if empty_ok else "path must be 1..255 bytes"
+        )
+    if not raw and not empty_ok:
+        raise BinmonError("path must be 1..255 bytes")
+    return _counted(raw)
 
 
 class BinmonError(RuntimeError):
@@ -259,6 +288,11 @@ class BinMon:
                 self._sock = None
                 time.sleep(retry_delay)
         raise BinmonError(f"could not connect to binmon at {self.host}:{self.port}: {last_err}")
+
+    @property
+    def connected(self) -> bool:
+        """Whether the socket is open."""
+        return self._sock is not None
 
     def close(self) -> None:
         if self._sock is not None:
@@ -559,6 +593,51 @@ class BinMon:
             body += struct.pack("<BBH", 3, rid, val & 0xFFFF)
         self.call(OPCODE.REGISTERS_SET, body)
 
+    # ---- registers by name, keyboard, info, quit ----------------------
+
+    def registers_available(self, memspace: int = MEMSPACE_MAIN) -> dict[str, int]:
+        """REGISTERS_AVAILABLE (0x83): ``{name: register id}`` of a memspace's CPU.
+
+        Body per register: u8 size, u8 id, u8 bits, u8 name length, name. Several
+        names may share an id (e.g. the flags)."""
+        resp = self.call(OPCODE.REGISTERS_AVAILABLE, struct.pack("<B", memspace & 0xFF))
+        return self._parse_registers_available(resp.body)
+
+    @staticmethod
+    def _parse_registers_available(body: bytes) -> dict[str, int]:
+        if len(body) < 2:
+            raise BinmonError("registers_available short response")
+        (n,) = struct.unpack_from("<H", body)
+        out: dict[str, int] = {}
+        p = 2
+        for _ in range(n):
+            if p + 4 > len(body) or p + 1 + body[p] > len(body):
+                raise BinmonError("registers_available short response")
+            name_len = body[p + 3]
+            out[body[p + 4 : p + 4 + name_len].decode("latin-1")] = body[p + 1]
+            p += 1 + body[p]
+        return out
+
+    def keyboard_feed(self, text: str | bytes) -> None:
+        """KEYBOARD_FEED (0x72): put PETSCII text into the KERNAL keyboard buffer."""
+        raw = text.encode("latin-1") if isinstance(text, str) else bytes(text)
+        if len(raw) > 255:
+            raise BinmonError("keyboard_feed text too long (255 bytes max)")
+        self.call(OPCODE.KEYBOARD_FEED, bytes([len(raw)]) + raw)
+
+    def vice_info(self) -> tuple[int, ...]:
+        """VICE_INFO (0x85): the emulator version, e.g. ``(3, 10, 0, 0)``."""
+        body = self.call(OPCODE.VICE_INFO).body
+        if not body or len(body) < 1 + body[0]:
+            raise BinmonError("vice_info short response")
+        return tuple(body[1 : 1 + body[0]])
+
+    def quit(self) -> None:
+        """QUIT (0xBB): exit the emulator, which writes attached images back. The
+        emulator may close the connection before answering; that is not an error."""
+        with contextlib.suppress(OSError, BinmonError):
+            self.call_keep_halted(OPCODE.QUIT, require_ok=False)
+
     # ---- single-shot execution helpers --------------------------------
 
     def advance_instructions(self, count: int = 1, step_over_subroutines: bool = False) -> None:
@@ -580,9 +659,7 @@ class BinMon:
         (registers by name, numbers as `$hh`/`0xhh`, memory as `@(addr)`), e.g.
         ``@(0x09c0) == 0x90``. This is what lets a resume stop at EXACTLY a target
         memory value instead of at every checkpoint hit."""
-        if isinstance(expr, str):
-            expr = expr.encode("ascii")
-        body = struct.pack("<IB", checknum & 0xFFFFFFFF, len(expr)) + expr
+        body = struct.pack("<I", checknum & 0xFFFFFFFF) + _counted(expr)
         self.call(OPCODE.CONDITION_SET, body)
 
     def _checkpoint_for(self, target: int, timeout: float) -> "Checkpoint":
@@ -621,6 +698,44 @@ class BinMon:
             auto_resume=False,
         )
 
+    def _resume_wait(
+        self, checknum: int, timeout: float, any_stop: bool = False
+    ) -> tuple[bool, bool, bool]:
+        """Resume the CPU and read events until checkpoint ``checknum``'s hit and the
+        STOPPED that follows it. With ``any_stop``, a STOPPED or JAM without that hit
+        ends the wait too. Returns ``(stopped, hit, exit_acked)``; ``stopped`` is
+        False when ``timeout`` passed first, the CPU then still running."""
+        with self._lock:
+            assert self._sock is not None, "call connect() first"
+            old_to = self._sock.gettimeout()
+            exit_req = self._next_req()
+            exit_acked = hit = False
+            try:
+                self._send(OPCODE.EXIT, b"", exit_req)
+                deadline = time.monotonic() + timeout
+                while (left := deadline - time.monotonic()) > 0:
+                    self._sock.settimeout(left)
+                    resp = self._read_response()
+                    if resp.req_id == exit_req:
+                        exit_acked = True
+                    elif resp.req_id != EVENT_REQ_ID:
+                        continue
+                    elif resp.opcode == CHECKPOINT_INFO:
+                        hit = hit or (
+                            len(resp.body) >= 5
+                            and bool(resp.body[4])
+                            and struct.unpack_from("<I", resp.body)[0] == checknum
+                        )
+                    elif resp.opcode == OPCODE.STOPPED and hit:
+                        return True, hit, exit_acked
+                    elif resp.opcode in (OPCODE.STOPPED, OPCODE.JAM) and any_stop:
+                        return True, hit, exit_acked
+            except socket.timeout:
+                pass
+            finally:
+                self._sock.settimeout(old_to)
+            return False, hit, exit_acked
+
     def wait_for_checkpoint(self, checknum: int, timeout: float = 5.0) -> None:
         """Resume the CPU and wait for an ALREADY-INSTALLED stop_when_hit checkpoint.
 
@@ -630,32 +745,39 @@ class BinMon:
         on a host-timed frame boundary and can miss the frame it was meant to catch.
         Reusing one checkpoint removes that lottery.
         """
-        with self._lock:
-            assert self._sock is not None
-            old_to = self._sock.gettimeout()
-            self._sock.settimeout(timeout)
-            try:
-                exit_req = self._next_req()
-                self._send(OPCODE.EXIT, b"", exit_req)
-                deadline = time.monotonic() + timeout
-                hit = False
-                while time.monotonic() < deadline:
-                    resp = self._read_response()
-                    if resp.req_id == exit_req:
-                        continue
-                    if resp.req_id == 0xFFFFFFFF:
-                        if resp.opcode == 0x11:
-                            if (
-                                len(resp.body) >= 5
-                                and resp.body[4]
-                                and struct.unpack("<I", resp.body[:4])[0] == checknum
-                            ):
-                                hit = True
-                        elif resp.opcode == OPCODE.STOPPED and hit:
-                            return
-                raise BinmonError(f"wait_for_checkpoint(#{checknum}) timed out (hit={hit})")
-            finally:
-                self._sock.settimeout(old_to)
+        stopped, hit, _ = self._resume_wait(checknum, timeout)
+        if not stopped:
+            raise BinmonError(f"wait_for_checkpoint(#{checknum}) timed out (hit={hit})")
+
+    def run_until(self, target: int, memspace: int = MEMSPACE_MAIN, timeout: float = 5.0) -> bool:
+        """Resume until the CPU of ``memspace`` executes ``target``; True when its
+        checkpoint stopped the emulator there.
+
+        Installs a stop-on-hit exec checkpoint while halted, resumes, and waits
+        for the first stop. False on any other stop (another checkpoint, a JAM) or
+        when ``timeout`` passes, in which case the emulator is stopped with a PING.
+        The emulator is left halted and the checkpoint deleted either way.
+
+        A drive CPU stopped at ``target`` lags the main CPU; the next command runs
+        the drives on to the main CPU's clock, so only a loop at ``target`` holds a
+        drive there."""
+        body = struct.pack(
+            "<HHBBBBB", target & 0xFFFF, target & 0xFFFF, 1, 1, CHECK_EXEC, 0, memspace & 0xFF
+        )
+        resp = self._call_inner(
+            OPCODE.CHECKPOINT_SET, body, require_ok=True, timeout=timeout, auto_resume=False
+        )
+        cp = self._parse_checkpoint_info(resp.body)
+        try:
+            stopped, hit, _ = self._resume_wait(cp.checknum, timeout, any_stop=True)
+            if not stopped:
+                self.call_keep_halted(OPCODE.PING, timeout=timeout)
+            return stopped and hit
+        finally:
+            with contextlib.suppress(BinmonError):
+                self.call_keep_halted(
+                    OPCODE.CHECKPOINT_DELETE, struct.pack("<I", cp.checknum), require_ok=False
+                )
 
     def run_until_pc(self, target: int, timeout: float = 5.0, condition: str | None = None) -> None:
         """Resume CPU until execution reaches `target`. Implementation: set a
@@ -715,47 +837,11 @@ class BinMon:
         cp = self._checkpoint_for(target, timeout)
         self._toggle_checkpoint(cp.checknum, True, timeout)
         try:
-            # Resume CPU. We send EXIT manually and wait for the unsolicited
-            # STOPPED event to indicate the checkpoint fired.
-            with self._lock:
-                assert self._sock is not None
-                old_to = self._sock.gettimeout()
-                self._sock.settimeout(timeout)
-                try:
-                    exit_req = self._next_req()
-                    self._send(OPCODE.EXIT, b"", exit_req)
-                    deadline = time.monotonic() + timeout
-                    exit_acked = False
-                    hit = False
-                    while time.monotonic() < deadline:
-                        resp = self._read_response()
-                        if resp.req_id == exit_req:
-                            exit_acked = True
-                            continue
-                        if resp.req_id == 0xFFFFFFFF:
-                            if resp.opcode == 0x11:  # CHECKPOINT_INFO event
-                                # Match OUR checknum: a stale event from a previous
-                                # run_until_pc would otherwise satisfy this wait and
-                                # return with the CPU still running.
-                                if (
-                                    len(resp.body) >= 5
-                                    and resp.body[4]
-                                    and struct.unpack("<I", resp.body[:4])[0] == cp.checknum
-                                ):
-                                    hit = True
-                            elif resp.opcode == OPCODE.STOPPED:
-                                # Server emits STOPPED whenever the CPU
-                                # halts. Return as soon as we've seen a
-                                # checkpoint hit (which arrives moments
-                                # before the STOPPED event).
-                                if hit:
-                                    return
-                    raise BinmonError(
-                        f"run_until_pc(${target:04X}) timed out "
-                        f"(exit_acked={exit_acked}, hit={hit})"
-                    )
-                finally:
-                    self._sock.settimeout(old_to)
+            stopped, hit, exit_acked = self._resume_wait(cp.checknum, timeout)
+            if not stopped:
+                raise BinmonError(
+                    f"run_until_pc(${target:04X}) timed out (exit_acked={exit_acked}, hit={hit})"
+                )
         finally:
             # Disable rather than delete: the checkpoint is cached for reuse, and a
             # live stop-on-hit would otherwise pre-empt every later wait.
@@ -798,41 +884,12 @@ class BinMon:
             auto_resume=False,
         )
         try:
-            with self._lock:
-                assert self._sock is not None
-                old_to = self._sock.gettimeout()
-                self._sock.settimeout(timeout)
-                try:
-                    exit_req = self._next_req()
-                    self._send(OPCODE.EXIT, b"", exit_req)
-                    deadline = time.monotonic() + timeout
-                    exit_acked = False
-                    hit = False
-                    while time.monotonic() < deadline:
-                        resp = self._read_response()
-                        if resp.req_id == exit_req:
-                            exit_acked = True
-                            continue
-                        if resp.req_id == 0xFFFFFFFF:
-                            if resp.opcode == 0x11:  # CHECKPOINT_INFO event
-                                # Match OUR checknum: a stale event from a previous
-                                # run_until_pc would otherwise satisfy this wait and
-                                # return with the CPU still running.
-                                if (
-                                    len(resp.body) >= 5
-                                    and resp.body[4]
-                                    and struct.unpack("<I", resp.body[:4])[0] == cp.checknum
-                                ):
-                                    hit = True
-                            elif resp.opcode == OPCODE.STOPPED:
-                                if hit:
-                                    return
-                    raise BinmonError(
-                        f"run_until_pc(${target:04X} if {condition!r}) timed out "
-                        f"(exit_acked={exit_acked}, hit={hit})"
-                    )
-                finally:
-                    self._sock.settimeout(old_to)
+            stopped, hit, exit_acked = self._resume_wait(cp.checknum, timeout)
+            if not stopped:
+                raise BinmonError(
+                    f"run_until_pc(${target:04X} if {condition!r}) timed out "
+                    f"(exit_acked={exit_acked}, hit={hit})"
+                )
         finally:
             try:
                 self._call_inner(
@@ -848,9 +905,7 @@ class BinMon:
     def autostart(self, path: bytes | str, run_after: bool = True, file_index: int = 0) -> None:
         """Autostart a disk/PRG image at runtime. path may be PETSCII bytes
         or a UTF-8 str (will be encoded to ASCII)."""
-        if isinstance(path, str):
-            path = path.encode("ascii")
-        body = struct.pack("<BHB", int(run_after), file_index, len(path)) + path
+        body = struct.pack("<BH", int(run_after), file_index) + _counted(path)
         self.call(OPCODE.AUTOSTART, body)
 
     # ---- resources -----------------------------------------------------
@@ -858,28 +913,15 @@ class BinMon:
     def resource_set_string(self, name: str, value: str) -> None:
         """RESOURCE_SET (0x44) for a string-typed resource. Used to attach
         and detach disk images at runtime by setting Drive8Image, etc."""
-        name_b = name.encode("ascii")
-        value_b = value.encode("ascii")
-        body = (
-            bytes([0x00])  # type 0 = string
-            + bytes([len(name_b)])
-            + name_b  # name with u8 length
-            + bytes([len(value_b)])
-            + value_b  # value with u8 length
-        )
-        self.call(OPCODE.RESOURCE_SET, body)
+        self._resource_set(name, RESOURCE_STRING, value.encode("ascii"))
 
     def resource_set_int(self, name: str, value: int) -> None:
         """RESOURCE_SET (0x44) for an int-typed resource."""
-        name_b = name.encode("ascii")
-        body = (
-            bytes([0x01])  # type 1 = int
-            + bytes([len(name_b)])
-            + name_b
-            + bytes([4])  # value length is 4 (u32 LE)
-            + struct.pack("<I", value & 0xFFFFFFFF)
-        )
-        self.call(OPCODE.RESOURCE_SET, body)
+        self._resource_set(name, RESOURCE_INT, struct.pack("<I", value & 0xFFFFFFFF))
+
+    def _resource_set(self, name: str, kind: int, value: bytes) -> None:
+        """RESOURCE_SET body: u8 type, then the name and the value, each u8-length prefixed."""
+        self.call(OPCODE.RESOURCE_SET, bytes([kind]) + _counted(name) + _counted(value))
 
     # ---- DRIVE_ATTACH (asid-vice 0x78) --------------------------------
     #
@@ -894,11 +936,7 @@ class BinMon:
         any previously-attached image first, which closes open files and
         flushes the BAM back to host disk — so a same-path call is also
         the canonical way to flush after a guest-side save."""
-        path_b = path.encode("ascii")
-        if len(path_b) > 255:
-            raise BinmonError("path too long (255 bytes max)")
-        body = bytes([unit, drive, len(path_b)]) + path_b
-        self.call(OPCODE.DRIVE_ATTACH, body)
+        self.call(OPCODE.DRIVE_ATTACH, bytes([unit, drive]) + _path_field(path, empty_ok=True))
 
     def detach_drive(self, unit: int = 8, drive: int = 0) -> None:
         """Detach whatever image is currently on (unit, drive)."""
@@ -940,11 +978,7 @@ class BinMon:
         side / inside the container). Turns warp mode off so frames are
         actually encoded; call video_stop() to finalize the file and
         restore the previous warp state. Path should end in .avi."""
-        path_b = path.encode("ascii")
-        if not path_b or len(path_b) > 255:
-            raise BinmonError("path must be 1..255 bytes")
-        body = bytes([1, len(path_b)]) + path_b
-        self.call(OPCODE.VIDEO_RECORD, body)
+        self.call(OPCODE.VIDEO_RECORD, bytes([1]) + _path_field(path, empty_ok=False))
 
     def video_stop(self) -> None:
         """Stop recording: flush and close the AVI file and restore the warp
@@ -1079,11 +1113,12 @@ class BinMon:
         checkpoint_list, so this is the right mode for byte-granular
         polled coverage where the harness only needs the cumulative
         hit set and does not want to drain ~10^7 events/s during warp
-        playback."""
+        playback. The silent byte is sent only when set, so stock VICE
+        sees the standard 9-byte body."""
         if end is None:
             end = start
         body = struct.pack(
-            "<HHBBBB BB",
+            "<HHBBBBB",
             start & 0xFFFF,
             end & 0xFFFF,
             int(stop_when_hit),
@@ -1091,8 +1126,9 @@ class BinMon:
             op & 0xFF,
             int(temporary),
             memspace & 0xFF,
-            int(silent),
         )
+        if silent:
+            body += b"\x01"
         resp = self.call(OPCODE.CHECKPOINT_SET, body)
         return self._parse_checkpoint_info(resp.body)
 
@@ -1146,6 +1182,18 @@ class BinMon:
 
     # ---- cpuhistory (CPUHISTORY_GET, opcode 0x86) ----------------------
 
+    def cpuhistory_raw(self, count: int = 256, memspace: int = MEMSPACE_MAIN) -> bytes:
+        """The raw CPUHISTORY_GET response body for the last ``count``
+        (1..HISTORY_MAX) instructions of ``memspace``; decode it with
+        cpuhistory_get's layout or ``vice_driver.history.parse_history``."""
+        if count < 1 or count > HISTORY_MAX:
+            raise BinmonError(f"cpuhistory count out of range: {count}")
+        body = struct.pack("<BI", memspace & 0xFF, count)
+        resp = self.call(OPCODE.CPUHISTORY_GET, body, timeout=10.0)
+        if len(resp.body) < 4:
+            raise BinmonError("cpuhistory short response")
+        return resp.body
+
     def cpuhistory_get(
         self, count: int = 256, memspace: int = MEMSPACE_MAIN
     ) -> list[CpuHistoryRecord]:
@@ -1164,21 +1212,16 @@ class BinMon:
             (after register block) 8 bytes cycle (u64 LE), 1 byte
             instruction_length (=4), then op, p1, p2, 0xff placeholder.
         """
-        if count < 1 or count > 0xFFFF:
-            raise BinmonError(f"cpuhistory count out of range: {count}")
-        body = struct.pack("<BI", memspace & 0xFF, count)
-        resp = self.call(OPCODE.CPUHISTORY_GET, body, timeout=10.0)
-        if len(resp.body) < 4:
-            raise BinmonError("cpuhistory short response")
-        n = struct.unpack("<I", resp.body[:4])[0]
+        body = self.cpuhistory_raw(count, memspace)
+        n = struct.unpack("<I", body[:4])[0]
         out: list[CpuHistoryRecord] = []
         cur = 4
         for _ in range(n):
-            if cur >= len(resp.body):
+            if cur >= len(body):
                 raise BinmonError("cpuhistory truncated mid-record")
-            item_size = resp.body[cur]
+            item_size = body[cur]
             cur += 1
-            payload = resp.body[cur : cur + item_size]
+            payload = body[cur : cur + item_size]
             if len(payload) < item_size:
                 raise BinmonError("cpuhistory payload short")
             cur += item_size

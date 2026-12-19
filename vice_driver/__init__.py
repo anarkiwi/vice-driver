@@ -12,7 +12,11 @@ Public surface:
   * :mod:`vice_driver.display` — DISPLAY_GET / PALETTE_GET parsing +
     true-colour framebuffer extraction and a stdlib-only PNG writer.
   * :mod:`vice_driver.vice_docker` — one-shot container management for
-    the asid-vice Docker image.
+    the asid-vice (or any VICE) Docker image, with per-unit drives.
+  * :mod:`vice_driver.vice` — :class:`Vice`: a stopped emulator container
+    and its binmon client, with drive-memspace helpers.
+  * :mod:`vice_driver.history` — CPU history as a numpy structured array
+    (needs the ``numpy`` extra; not imported here).
   * :mod:`vice_driver.coverage` — per-action code-coverage harness using
     CHECK_EXEC checkpoints + cpuhistory drains.
   * :mod:`vice_driver.expect` — :class:`Expect` predicate and
@@ -33,6 +37,7 @@ from .display import (
 from .expect import Expect, ExpectPredicate, verify
 from .keys import KEY, canonical_name, chord_to_keys, lookup, text_to_chords
 from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii
+from .vice import Vice, memspace
 from .vice_docker import DiskMount, ViceContainer, ViceContainerError
 
 __all__ = [
@@ -47,11 +52,13 @@ __all__ = [
     "KEY",
     "OPCODE",
     "ScreenSnapshot",
+    "Vice",
     "ViceContainer",
     "ViceContainerError",
     "canonical_name",
     "chord_to_keys",
     "lookup",
+    "memspace",
     "parse_display_response",
     "parse_palette_response",
     "parse_screen_response",
@@ -61,4 +68,4 @@ __all__ = [
     "write_png",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

@@ -12,6 +12,8 @@ updates:
           - "ruff"
           - "black"
           - "pyright"
+          - "pysayme"
+          - "numpy"
 
   - package-ecosystem: "github-actions"
     directory: "/"

@@ -6,6 +6,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 
+import pytest
+
 from vice_driver.expect import Expect, verify
 
 
@@ -27,23 +29,16 @@ class FakeBinMon:
         return bytes([self.sequence[idx]])
 
 
-def test_verify_exact_match_first_read() -> None:
-    bm = FakeBinMon(sequence=[0x42])
-    ok, observed = verify(bm, Expect(addr=0x1234, want=0x42, timeout=0.1))  # type: ignore[arg-type]
-    assert ok is True
-    assert observed == 0x42
-    assert bm.reads == 1
-
-
-def test_verify_exact_match_after_polls() -> None:
-    bm = FakeBinMon(sequence=[0, 0, 0x42])
+@pytest.mark.parametrize("misses", [0, 2])
+def test_verify_exact_match_after_misses(misses: int) -> None:
+    bm = FakeBinMon(sequence=[0] * misses + [0x42])
     ok, observed = verify(
         bm,  # type: ignore[arg-type]
         Expect(addr=0x1234, want=0x42, timeout=1.0, poll_interval=0.01),
     )
     assert ok is True
     assert observed == 0x42
-    assert bm.reads >= 3
+    assert bm.reads == misses + 1
 
 
 def test_verify_callable_predicate() -> None:

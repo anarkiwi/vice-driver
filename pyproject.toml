@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vice-driver"
-version = "0.6.0"
+version = "0.7.0"
 description = "Python automation framework for driving asid-vice (a binmon-extended C64 emulator) — protocol client, key matrix + chord typing, screen scrape, container management, code-coverage harness."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -27,7 +27,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
-    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Testing",
@@ -39,7 +38,12 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+numpy = [
+    "numpy>=1.26",
+]
 dev = [
+    "numpy>=1.26",
+    "pysayme>=0.11",
     "pytest>=7.4",
     "pytest-cov>=4.0",
     "ruff>=0.4",
@@ -59,6 +63,9 @@ exclude = ["tests*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+markers = [
+    "docker: runs the emulator in Docker (skipped unless docker and the image are available)",
+]
 # Coverage gate: every unit-test run must hit at least 85% of vice_driver/.
 # --cov-config keeps the configuration in this file (under [tool.coverage.*])
 # so editor-driven runs and CI see the same thresholds.
@@ -102,3 +109,6 @@ ignore = [
 [tool.black]
 line-length = 100
 target-version = ["py312"]
+
+[tool.pysayme]
+roots = ["vice_driver", "tests"]
