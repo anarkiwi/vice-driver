@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.7.1] — private emulator HOME
+
+### Fixed
+
+- The emulator's HOME is a tmpfs inside the container (`/vice/home`), not the
+  `workdir`, so VICE no longer creates root-owned `.config` and `.cache` in a
+  bind-mounted host directory. `workdir` is mounted at `/vice/work` only.
+
+### Documented
+
+- An exec checkpoint at the PC an emulator resumes at is not hit by that
+  instruction.
+
 ## [0.7.0] — drive bench in Docker
 
 ### Added
