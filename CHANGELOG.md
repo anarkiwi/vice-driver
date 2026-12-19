@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.7.0] — drive bench in Docker
+
+### Added
+
+- `vice_driver.vice.Vice`: a stopped emulator container with a connected
+  `BinMon` (`auto_resume=False`), true drive emulation on units 8-11, sound off
+  and seed 1. `names(space)`, `registers(space)` and `set_registers(space, **regs)`
+  by register name, `history(space, count)`, `clock(space)`,
+  `run_until(space, addr, timeout)`; `close()` quits, so images are written back.
+  `memspace(unit)`, `DRIVE_HZ`, `DRIVE_TYPE`.
+- `ViceContainer`: `drives={unit: (model, image)}` (images mounted read-write,
+  refused if missing), `history_lines`, `seed`, `sound`, `logcolorize`,
+  `binmon_port=None` (Docker picks the port; `published_port` after `start()`),
+  `binmon_host` / `$VICE_DRIVER_HOST`, `publish_address`, `network`, `workdir`,
+  `runner` (the subprocess.run used for docker), `binmon_address()`, `wait()`.
+- `BinMon.registers_available(memspace)` (0x83), `keyboard_feed(text)` (0x72),
+  `vice_info()` (0x85), `quit()` (0xBB), `cpuhistory_raw(count, memspace)`,
+  `connected`, and `run_until(target, memspace, timeout) -> bool`: a stop-on-hit
+  checkpoint on any CPU, False on another stop or a timeout (then stopped).
+- `vice_driver.history` (extra `vice-driver[numpy]`): `HISTORY_DTYPE`,
+  `parse_history(body, names)`, `cpuhistory_array`, `operands`, `accesses`,
+  `ABSOLUTE`, `LOADS`, `STORES`, `HISTORY_MAX`.
+- A `docker` pytest marker and CI job running the emulator tests in Docker;
+  a pysayme CI job.
+
+### Changed
+
+- `checkpoint_set` sends asid-vice's `silent` byte only when `silent=True`, so
+  stock VICE gets the standard 9-byte body.
+- `run_until_pc` and `wait_for_checkpoint` raise `BinmonError` on a timeout
+  where a socket timeout used to escape.
+- Linux only: the macOS classifier is gone.
+
 ## [0.6.0] — named banks + full 64K memory reads
 
 ### Fixed

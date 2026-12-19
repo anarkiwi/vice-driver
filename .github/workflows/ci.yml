@@ -71,3 +71,29 @@ jobs:
         run: pip install -e ".[dev]"
       - name: Pyright
         run: pyright vice_driver
+
+  pysayme:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install package + dev extras
+        run: pip install -e ".[dev]"
+      - name: pysayme
+        run: pysayme check --behaviour
+
+  docker-vice:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install package + dev extras
+        run: pip install -e ".[dev]"
+      - name: Pull emulator image
+        run: docker pull anarkiwi/asid-vice:latest
+      - name: Emulator tests in Docker
+        run: pytest -m docker tests/integration --no-cov

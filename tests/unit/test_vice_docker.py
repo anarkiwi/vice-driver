@@ -328,3 +328,182 @@ def test_context_manager_starts_and_stops(mock_docker: dict[str, list]) -> None:
     cmds = [c[1] for c in mock_docker["calls"]]
     assert "run" in cmds
     assert "stop" in cmds
+
+
+# ---- drive bench options, port discovery, host modes ------------------------
+
+
+class FakeDocker:
+    """A runner standing in for subprocess.run: records argv, answers by subcommand."""
+
+    def __init__(self, port_out: str = "127.0.0.1:49153\n") -> None:
+        self.calls: list[list[str]] = []
+        self.port_out = port_out
+
+    def __call__(self, cmd: list[str], **kwargs: Any) -> Any:
+        self.calls.append(cmd)
+        if cmd[1] == "port":
+            return _completed(stdout=self.port_out)
+        if cmd[1] == "wait" and kwargs.get("timeout") == 0:
+            raise subprocess.TimeoutExpired(cmd, 0)
+        return _completed(stdout="cid\n")
+
+    def run_cmd(self) -> list[str]:
+        return next(c for c in self.calls if c[1] == "run")
+
+
+@pytest.fixture
+def docker_on_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vice_docker.shutil, "which", lambda _b: "docker")
+    monkeypatch.delenv(vice_docker.HOST_ENV, raising=False)
+
+
+def _flag(args: list[str], flag: str) -> str:
+    return args[args.index(flag) + 1]
+
+
+def test_bench_args_drives_history_seed_sound_and_extra(tmp_path: Any) -> None:
+    image = tmp_path / "work.d81"
+    image.write_bytes(b"\0")
+    c = ViceContainer(
+        drives={8: ("1581", str(image)), 10: ("1541", None)},
+        history_lines=1234,
+        seed=1,
+        sound=False,
+        logcolorize=False,
+        warp=False,
+        extra_args=["-ntsc"],
+    )
+    args = c.x64sc_args()
+    assert _flag(args, "-monchislines") == "1234"
+    assert _flag(args, "-seed") == "1"
+    assert "+sound" in args and "+logcolorize" in args and "-warp" not in args
+    assert [_flag(args, f"-drive{u}type") for u in (8, 9, 10, 11)] == ["1581", "0", "1541", "0"]
+    assert "-drive8truedrive" in args and _flag(args, "-drive8idle") == "0"
+    assert "-drive10truedrive" in args and "-10" not in args
+    assert "-drive9truedrive" not in args
+    assert _flag(args, "-8") == "/vice/drive8/work.d81"
+    assert args[-1] == "-ntsc"
+
+
+def test_bench_args_absent_by_default() -> None:
+    args = ViceContainer(logcolorize=True).x64sc_args()
+    assert "-logcolorize" in args
+    for flag in ("-drive8type", "-monchislines", "-seed", "+sound"):
+        assert flag not in args
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_drive_images_are_mounted_read_write(tmp_path: Any) -> None:
+    image = tmp_path / "a.d64"
+    image.write_bytes(b"\0")
+    docker = FakeDocker()
+    ViceContainer(drives={9: ("1541", str(image))}, runner=docker).start()
+    run = docker.run_cmd()
+    assert f"{image}:/vice/drive9/a.d64:rw" in run
+
+
+@pytest.mark.parametrize(
+    ("drives", "match"),
+    [
+        ({12: ("1541", None)}, "not 8..11"),
+        ({8: ("1540", None)}, "unknown drive model"),
+        ({8: ("1581", "/nonexistent/x.d81")}, "does not exist"),
+    ],
+)
+@pytest.mark.usefixtures("docker_on_path")
+def test_bad_drives_are_refused_before_docker_runs(drives: Any, match: str) -> None:
+    docker = FakeDocker()
+    with pytest.raises(ViceContainerError, match=match):
+        ViceContainer(drives=drives, runner=docker).start()
+    assert docker.calls == []
+
+
+def test_drive_image_path_needs_an_image() -> None:
+    with pytest.raises(ViceContainerError, match="no image"):
+        ViceContainer(drives={8: ("1581", None)}).drive_image_path(8)
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_workdir_must_exist_and_becomes_home(tmp_path: Any) -> None:
+    docker = FakeDocker()
+    with pytest.raises(ViceContainerError, match="workdir"):
+        ViceContainer(workdir=str(tmp_path / "missing"), runner=docker).start()
+    ViceContainer(workdir=str(tmp_path), runner=docker).start()
+    run = docker.run_cmd()
+    assert f"{tmp_path}:/vice/work:rw" in run and _flag(run, "-e") == "HOME=/vice/work"
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_picked_port_is_published_on_loopback_and_read_back() -> None:
+    docker = FakeDocker("0.0.0.0:49160\n[::]:49160\n")
+    c = ViceContainer(binmon_port=None, runner=docker)
+    with pytest.raises(ViceContainerError, match="before start"):
+        c.binmon_address()
+    c.start()
+    assert _flag(docker.run_cmd(), "-p") == "127.0.0.1::6502"
+    assert docker.calls[-1] == ["docker", "port", "cid", "6502/tcp"]
+    assert c.binmon_address() == ("127.0.0.1", 49160)
+    c.stop()
+    assert c.published_port is None
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_explicit_port_is_honoured() -> None:
+    docker = FakeDocker()
+    c = ViceContainer(binmon_port=7000, runner=docker)
+    c.start()
+    assert _flag(docker.run_cmd(), "-p") == "7000:6502"
+    assert [cmd[1] for cmd in docker.calls] == ["run"]
+    assert c.binmon_address() == ("127.0.0.1", 7000)
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_host_from_env_publishes_on_all_interfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(vice_docker.HOST_ENV, "172.17.0.1")
+    docker = FakeDocker("0.0.0.0:49161\n")
+    c = ViceContainer(binmon_port=None, runner=docker)
+    c.start()
+    assert _flag(docker.run_cmd(), "-p") == "0.0.0.0::6502"
+    assert c.binmon_address() == ("172.17.0.1", 49161)
+    assert ViceContainer(binmon_host="dockerhost", binmon_port=1).binmon_address()[0] == (
+        "dockerhost"
+    )
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_publish_address_override() -> None:
+    docker = FakeDocker()
+    ViceContainer(binmon_port=None, publish_address="10.0.0.2", runner=docker).start()
+    assert _flag(docker.run_cmd(), "-p") == "10.0.0.2::6502"
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_network_mode_connects_by_name_without_publishing() -> None:
+    docker = FakeDocker()
+    c = ViceContainer(name="bench", network="testnet", binmon_port=None, runner=docker)
+    c.start()
+    run = docker.run_cmd()
+    assert _flag(run, "--network") == "testnet" and "-p" not in run
+    assert [cmd[1] for cmd in docker.calls] == ["run"]
+    assert c.binmon_address() == ("bench", 6502)
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_unreadable_port_stops_the_container() -> None:
+    docker = FakeDocker("")
+    c = ViceContainer(binmon_port=None, runner=docker)
+    with pytest.raises(ViceContainerError, match="no binmon port"):
+        c.start()
+    assert docker.calls[-1][1] == "stop" and c.container_id is None
+
+
+@pytest.mark.usefixtures("docker_on_path")
+def test_wait_reports_exit_or_timeout() -> None:
+    docker = FakeDocker()
+    c = ViceContainer(runner=docker)
+    assert c.wait() is True
+    c.start()
+    assert c.wait(5.0) is True
+    assert docker.calls[-1] == ["docker", "wait", "cid"]
+    assert c.wait(0) is False

@@ -22,8 +22,8 @@ over a single TCP socket per connection.
 - **`vice_driver.binmon`** — wire-level binary-monitor client. Handles
   framing, request/response matching by id, asynchronous events (STOPPED
   / RESUMED / JAM), checkpoints (CHECK_EXEC / CHECK_LOAD / CHECK_STORE),
-  cpuhistory, mem_get / mem_set, register get/set, keymatrix tap +
-  set + get, SCREEN_GET.
+  cpuhistory, mem_get / mem_set, register get/set and names, keyboard
+  feed, VICE info, quit, keymatrix tap + set + get, SCREEN_GET.
 - **`vice_driver.keys`** — symbolic C64 key-matrix names (case-insensitive
   with aliases) + ASCII → chord conversion for typing text into programs
   that read the matrix directly.
@@ -34,8 +34,16 @@ over a single TCP socket per connection.
   stdlib-only PNG writer. Grabs VICE's own rendered display (border, sprites,
   raster effects, any video mode), not just text-mode screen codes.
 - **`vice_driver.vice_docker`** — `ViceContainer` context manager that
-  spins up a one-shot asid-vice Docker container with the right binmon
-  binding, sound dump, SID configuration, and disk mounts.
+  spins up a one-shot emulator Docker container (asid-vice by default, or any
+  VICE image via `image=`) with the right binmon binding, sound dump, SID
+  configuration, disk mounts and per-unit drives.
+- **`vice_driver.vice`** — `Vice`: a stopped emulator container with a
+  connected `BinMon`, true drive emulation on units 8-11, register access by
+  name, CPU history, and `run_until(space, addr, timeout)` on any CPU.
+  `memspace(unit)` maps drive units to binmon memspaces.
+- **`vice_driver.history`** — CPUHISTORY_GET as a numpy structured array
+  (`HISTORY_DTYPE`) and `accesses()`, the absolute loads and stores in it
+  with their values. Needs the `numpy` extra.
 - **`vice_driver.coverage`** — per-action 6502 code-coverage harness
   built on CHECK_EXEC checkpoints + cpuhistory drains. Byte- or
   page-granularity.
@@ -44,7 +52,7 @@ over a single TCP socket per connection.
 
 ## Requirements
 
-- Python ≥ 3.10
+- Python ≥ 3.12, Linux
 - Docker. The default image is the published
   [`anarkiwi/asid-vice:latest`](https://hub.docker.com/r/anarkiwi/asid-vice)
   (pulled automatically on first run, or `docker pull anarkiwi/asid-vice:latest`).
@@ -57,6 +65,7 @@ over a single TCP socket per connection.
 
 ```sh
 pip install vice-driver
+pip install 'vice-driver[numpy]'   # for vice_driver.history and Vice.history
 ```
 
 For development:
@@ -93,6 +102,36 @@ with container:
     bm.close()
 ```
 
+## Drive bench
+
+```python
+from vice_driver import Vice, memspace
+
+with Vice({8: ("1581", "/scratch/me/repo/build/disk.d81")}, machine="x128") as v:
+    space = memspace(8)
+    v.run_until(space, 0xFF03, timeout=30)
+    print(v.registers(space)["PC"], v.history(space, 100)["pc"])
+```
+
+`Vice` (and `ViceContainer`) options:
+
+| option | effect |
+| --- | --- |
+| `drives={unit: (model, image)}` | units 8-11: `-driveNtype` (0 off), true drive, `-driveNidle 0`, the image mounted read-write |
+| `machine` / `emulator` | `x64sc`, `x128`, ... |
+| `history_lines` | `-monchislines N` |
+| `warp`, `seed`, `sound`, `logcolorize` | `-warp`, `-seed N`, `+sound`, `+logcolorize` |
+| `extra` / `extra_args` | further flags, e.g. `-ntsc` |
+| `image` | any VICE image (stock VICE 3.10 works) |
+| `binmon_port=None` | publish on a port Docker picks, read back with `docker port` |
+| `binmon_host`, `$VICE_DRIVER_HOST` | host to connect to (default 127.0.0.1) |
+| `network` | `--network NAME`; connect by container name, nothing published |
+| `workdir` | an existing directory mounted as the emulator's HOME |
+
+Image and workdir paths are host paths Docker can bind; they must exist.
+`close()` quits the emulator, which writes the images back, then stops the
+container.
+
 ## Testing
 
 ```sh
@@ -107,6 +146,9 @@ CI enforces:
 - `black --check` (format, redundant with ruff format but explicit)
 - `pytest` (unit tests)
 - Coverage ≥ 85% over `vice_driver/`
+- `pysayme check --behaviour`
+- `pytest -m docker tests/integration` against the asid-vice image
+  (`VICE_DRIVER_IMAGE` picks another; skipped when Docker or the image is missing)
 
 Run individual gates locally:
 

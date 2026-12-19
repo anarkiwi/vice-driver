@@ -121,7 +121,7 @@ def test_send_then_read_response_round_trips_header() -> None:
 
 
 def test_recv_exact_raises_on_closed_socket() -> None:
-    bm, s = _make_bm()
+    bm, _ = _make_bm()
 
     # Empty recv (no bytes scripted, no timeout window scripted) → socket.timeout
     # — _recv_exact only raises on EOF (b"" from recv), but FakeSocket raises
@@ -428,16 +428,6 @@ def test_advance_instructions_packs_count_and_step_over() -> None:
     assert count == 5
 
 
-def test_run_until_pc_fast_path_when_already_at_target() -> None:
-    bm, s = _make_bm()
-    # registers_get response: PC = target.
-    body = struct.pack("<H", 1) + struct.pack("<BBH", 3, REG_PC, 0x1234)
-    s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.REGISTERS_GET, body=body))
-    bm.run_until_pc(0x1234)
-    # Only one request should have been sent (REGISTERS_GET); no checkpoint.
-    assert len(s.sent) == 11 + 1  # header + memspace byte
-
-
 # ---- checkpoints -----------------------------------------------------------
 
 
@@ -607,7 +597,7 @@ def test_display_get_returns_body_and_sends_request() -> None:
     s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.DISPLAY_GET, body=body))
     out = bm.display_get()
     assert out == body
-    _, _, body_len, _, opcode = _parse_header(bytes(s.sent))
+    *_, opcode = _parse_header(bytes(s.sent))
     assert opcode == OPCODE.DISPLAY_GET
     assert bytes(s.sent)[11:] == bytes([1, 0])  # use_vic=1, format=indexed
 
@@ -690,77 +680,54 @@ def test_connect_raises_when_all_attempts_fail(monkeypatch: pytest.MonkeyPatch) 
 # ---- run_until_pc slow path -------------------------------------------------
 
 
-def test_run_until_pc_installs_checkpoint_and_waits_for_hit() -> None:
+def _checkpoint_event(checknum: int, target: int, hit: bool) -> bytes:
+    return struct.pack(
+        "<I B HH BBBB II BB",
+        checknum,
+        int(hit),
+        target,
+        target,
+        1,
+        1,
+        CHECK_EXEC,
+        1,
+        int(hit),
+        0,
+        0,
+        MEMSPACE_MAIN,
+    )
+
+
+@pytest.mark.parametrize(("hit_checknum", "returns"), [(99, True), (42, False)])
+def test_run_until_pc_waits_for_its_own_checkpoint_hit(hit_checknum: int, returns: bool) -> None:
+    """Only OUR checkpoint may end the wait: a stale hit event from a previous
+    run_until_pc must not satisfy it, which would return with the CPU still running."""
     bm, s = _make_bm()
     target = 0xABCD
     # registers_get reply: PC != target (so fast-path skipped).
     body = struct.pack("<H", 1) + struct.pack("<BBH", 3, REG_PC, 0x0000)
     s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.REGISTERS_GET, body=body))
-    # checkpoint_set reply: 23-byte CHECKPOINT_INFO body.
-    cp_body = struct.pack(
-        "<I B HH BBBB II BB", 99, 0, target, target, 1, 1, CHECK_EXEC, 1, 0, 0, 0, MEMSPACE_MAIN
+    s.recv_queue.extend(
+        _resp_bytes(
+            req_id=2, opcode=OPCODE.CHECKPOINT_SET, body=_checkpoint_event(99, target, False)
+        )
     )
-    s.recv_queue.extend(_resp_bytes(req_id=2, opcode=OPCODE.CHECKPOINT_SET, body=cp_body))
     # TOGGLE(enable) ack: the checkpoint is cached and armed while the CPU is halted.
     s.recv_queue.extend(_resp_bytes(req_id=3, opcode=OPCODE.CHECKPOINT_TOGGLE))
-    # EXIT ack.
     s.recv_queue.extend(_resp_bytes(req_id=4, opcode=OPCODE.EXIT))
-    # CHECKPOINT_INFO event (req_id=0xFFFFFFFF) with hit=True (byte 4 of body).
-    info_body = struct.pack(
-        "<I B HH BBBB II BB", 99, 1, target, target, 1, 1, CHECK_EXEC, 1, 1, 0, 0, MEMSPACE_MAIN
+    s.recv_queue.extend(
+        _resp_bytes(
+            req_id=0xFFFFFFFF, opcode=0x11, body=_checkpoint_event(hit_checknum, target, True)
+        )
     )
-    s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=0x11, body=info_body))
-    # STOPPED event.
     s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=OPCODE.STOPPED))
-    # CHECKPOINT_DELETE ack.
+    # TOGGLE(disable) ack.
     s.recv_queue.extend(_resp_bytes(req_id=5, opcode=OPCODE.CHECKPOINT_TOGGLE))
-    bm.run_until_pc(target, timeout=1.0)
-
-
-def test_run_until_pc_ignores_a_foreign_checkpoint_hit() -> None:
-    """Only OUR checkpoint may end the wait: a stale hit event from a previous
-    run_until_pc must not satisfy it, which would return with the CPU still running."""
-    bm, s = _make_bm()
-    target = 0xABCD
-    body = struct.pack("<H", 1) + struct.pack("<BBH", 3, REG_PC, 0x0000)
-    s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.REGISTERS_GET, body=body))
-    cp_body = struct.pack(
-        "<I B HH BBBB II BB",
-        99,
-        0,
-        target,
-        target,
-        1,
-        1,
-        CHECK_EXEC,
-        1,
-        0,
-        0,
-        0,
-        MEMSPACE_MAIN,
-    )
-    s.recv_queue.extend(_resp_bytes(req_id=2, opcode=OPCODE.CHECKPOINT_SET, body=cp_body))
-    s.recv_queue.extend(_resp_bytes(req_id=3, opcode=OPCODE.EXIT))
-    foreign = struct.pack(
-        "<I B HH BBBB II BB",
-        42,
-        1,
-        target,
-        target,
-        1,
-        1,
-        CHECK_EXEC,
-        1,
-        1,
-        0,
-        0,
-        MEMSPACE_MAIN,
-    )
-    s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=0x11, body=foreign))
-    s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=OPCODE.STOPPED))
-    s.recv_queue.extend(_resp_bytes(req_id=4, opcode=OPCODE.CHECKPOINT_DELETE))
-    with pytest.raises((BinmonError, socket.timeout)):
-        bm.run_until_pc(target, timeout=0.2)
+    if returns:
+        bm.run_until_pc(target, timeout=1.0)
+    else:
+        with pytest.raises((BinmonError, socket.timeout)):
+            bm.run_until_pc(target, timeout=0.2)
 
 
 def test_run_until_pc_fast_path_only_reads_registers() -> None:
