@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.8.1]
+
+### Fixed
+
+- Decode stock VICE DISPLAY_GET responses with a 13-byte header. VICE 3.10
+  omits the final four pixels from the wire. The driver sets those pixels to
+  index zero and reports their count in `DisplaySnapshot.padded_pixels`.
+
 ## [0.8.0]
 
 ### Added

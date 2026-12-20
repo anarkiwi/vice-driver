@@ -139,3 +139,17 @@ def test_save_png_uses_palette(tmp_path) -> None:
     w, h = snap.save_png(str(out), [(0, 0, 0), (9, 9, 9)])
     assert (w, h) == (1, 1)
     assert out.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_vice_310_field_length_excludes_bitmap_length() -> None:
+    """Stock packets place a length before the pixels and can omit the last word."""
+    pixels = bytes(range(12))
+    body = _build_display_body(pixels, dw=4, dh=3, field_len=13)
+    snap = parse_display_response(body[:-4])
+    assert snap.bitmap == pixels[:-4] + bytes(4)
+    assert snap.padded_pixels == 4
+    complete = parse_display_response(body)
+    assert complete.bitmap == pixels
+    assert complete.padded_pixels == 0
+    with pytest.raises(ValueError, match="truncated"):
+        parse_display_response(body[:-5])
