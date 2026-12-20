@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.10.0]
+
+### Added
+
+- Read and write revice RBT1 bus traces with `vice_driver.bustrace` and the numpy extra.
+
 ## [0.9.0]
 
 ### Added
