@@ -705,11 +705,18 @@ class BinMon:
         STOPPED that follows it. With ``any_stop``, a STOPPED or JAM without that hit
         ends the wait too. Returns ``(stopped, hit, exit_acked)``; ``stopped`` is
         False when ``timeout`` passed first, the CPU then still running."""
+        stopped, hits, ack = self._resume_hits({checknum}, timeout, any_stop)
+        return stopped, bool(hits), ack
+
+    def _resume_hits(
+        self, wanted: set[int], timeout: float, any_stop: bool
+    ) -> tuple[bool, set[int], bool]:
         with self._lock:
             assert self._sock is not None, "call connect() first"
             old_to = self._sock.gettimeout()
             exit_req = self._next_req()
-            exit_acked = hit = False
+            exit_acked = False
+            hits = set()
             try:
                 self._send(OPCODE.EXIT, b"", exit_req)
                 deadline = time.monotonic() + timeout
@@ -721,20 +728,31 @@ class BinMon:
                     elif resp.req_id != EVENT_REQ_ID:
                         continue
                     elif resp.opcode == CHECKPOINT_INFO:
-                        hit = hit or (
-                            len(resp.body) >= 5
-                            and bool(resp.body[4])
-                            and struct.unpack_from("<I", resp.body)[0] == checknum
-                        )
-                    elif resp.opcode == OPCODE.STOPPED and hit:
-                        return True, hit, exit_acked
-                    elif resp.opcode in (OPCODE.STOPPED, OPCODE.JAM) and any_stop:
-                        return True, hit, exit_acked
+                        if len(resp.body) >= 5 and resp.body[4]:
+                            number = struct.unpack_from("<I", resp.body)[0]
+                            if number in wanted:
+                                hits.add(number)
+                    elif resp.opcode == OPCODE.STOPPED and (hits or any_stop):
+                        return True, hits, exit_acked
+                    elif resp.opcode == OPCODE.JAM and any_stop:
+                        return True, set(), exit_acked
             except socket.timeout:
                 pass
             finally:
                 self._sock.settimeout(old_to)
-            return False, hit, exit_acked
+            return False, hits, exit_acked
+
+    def wait_for_checkpoints(self, checknums: Iterable[int], timeout: float = 5.0) -> set[int]:
+        """Resume to the first stop and return all requested checkpoint hits there."""
+        wanted = set(checknums)
+        if not wanted:
+            raise ValueError("at least one checkpoint required")
+        stopped, hits, _ = self._resume_hits(wanted, timeout, any_stop=True)
+        if not stopped:
+            raise BinmonError(f"wait_for_checkpoints({sorted(wanted)}) timed out")
+        if not hits:
+            raise BinmonError(f"checkpoints {sorted(wanted)} not hit: stopped elsewhere")
+        return hits
 
     def wait_for_checkpoint(self, checknum: int, timeout: float = 5.0) -> None:
         """Resume the CPU and wait for an ALREADY-INSTALLED stop_when_hit checkpoint.
@@ -956,6 +974,15 @@ class BinMon:
         in that window is guaranteed safe."""
         self.attach_drive(path, unit=unit, drive=drive)
 
+    def save_snapshot(self, path: str, timeout: float = 30.0) -> None:
+        """Save machine state without ROMs or disks at an emulator-side path."""
+        self.call(OPCODE.DUMP, bytes(2) + _counted(path.encode()), timeout=timeout)
+
+    def load_snapshot(self, path: str, timeout: float = 30.0) -> int | None:
+        """Restore a snapshot and return the PC if supplied by the emulator."""
+        body = self.call(OPCODE.UNDUMP, _counted(path.encode()), timeout=timeout).body
+        return struct.unpack_from("<H", body)[0] if len(body) >= 2 else None
+
     # ---- video recording (asid-vice 0x79) ------------------------------
     #
     # Drives VICE's native screenshot/movie recorder via the in-tree ZMBV
@@ -979,6 +1006,19 @@ class BinMon:
         actually encoded; call video_stop() to finalize the file and
         restore the previous warp state. Path should end in .avi."""
         self.call(OPCODE.VIDEO_RECORD, bytes([1]) + _path_field(path, empty_ok=False))
+
+    def video_record_rendered(self, path: str, height: int = 720) -> None:
+        """Record the filtered display to an emulator-side MP4 file."""
+        body = struct.pack("<BH", 2, height) + _path_field(path, empty_ok=False)
+        self.call(OPCODE.VIDEO_RECORD, body)
+
+    def video_pause(self) -> None:
+        """Suspend rendered frame capture."""
+        self.call(OPCODE.VIDEO_RECORD, bytes([3]))
+
+    def video_resume(self) -> None:
+        """Resume rendered frame capture."""
+        self.call(OPCODE.VIDEO_RECORD, bytes([4]))
 
     def video_stop(self) -> None:
         """Stop recording: flush and close the AVI file and restore the warp
