@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.8.0]
+
+### Added
+
+- BinMon supports multi-checkpoint waits, snapshots and rendered recording controls.
+- ViceContainer supports bridge address lookup and cleanup scoped by image, boot and PID namespace.
+
 ## [0.7.1] — private emulator HOME
 
 ### Fixed

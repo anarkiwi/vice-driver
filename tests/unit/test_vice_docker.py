@@ -509,3 +509,33 @@ def test_wait_reports_exit_or_timeout() -> None:
     assert c.wait(5.0) is True
     assert docker.calls[-1] == ["docker", "wait", "cid"]
     assert c.wait(0) is False
+
+
+def test_cleanup_limits_removal_to_own_and_dead_in_namespace(monkeypatch):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=f"own {vice_docker.os.getpid()}\nlive 1\norphan 99999999\nunknown\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    ViceContainer.kill_stale("test:image")
+    assert "ancestor=test:image" in calls[0]
+    assert f"label=org.anarkiwi.vice-driver.scope={vice_docker._scope()}" in calls[0]
+    assert calls[1] == ["docker", "rm", "-f", "own", "orphan"]
+    monkeypatch.setattr(vice_docker, "_scope", lambda: None)
+    ViceContainer.kill_stale("test:image")
+    assert len(calls) == 2
+
+
+def test_bridge_lookup(monkeypatch):
+    def run(cmd, **kwargs):
+        if cmd[-1] == "missing":
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="172.17.0.3\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert ViceContainer.bridge_ip("running") == "172.17.0.3"
+    assert ViceContainer.bridge_ip("missing") is None

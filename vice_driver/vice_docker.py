@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 log = logging.getLogger(__name__)
@@ -47,6 +48,29 @@ DRIVE_UNITS = (8, 9, 10, 11)
 DRIVE_DIR = "/vice/drive{unit}"
 WORKDIR = "/vice/work"
 HOME = "/vice/home"
+
+
+_OWNER = "org.anarkiwi.vice-driver.pid"
+_SCOPE = "org.anarkiwi.vice-driver.scope"
+
+
+def _scope() -> str | None:
+    """Identify the caller's boot and PID namespace on a shared Docker daemon."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return f"{boot}-{os.stat('/proc/self/ns/pid').st_ino}"
+    except OSError:
+        return None
+
+
+def _owner_dead(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_bytes().rpartition(b")")[2].split()
+        return bool(state) and state[0] in (b"Z", b"X")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
 class ViceContainerError(RuntimeError):
@@ -269,6 +293,66 @@ class ViceContainer:
 
     # ---- lifecycle ------------------------------------------------------
 
+    @staticmethod
+    def bridge_ip(container_id: str, log: Callable[[str], None] = print) -> str | None:
+        """Get the default Docker bridge address when host port forwarding is unavailable."""
+        try:
+            result = subprocess.run(
+                [
+                    "docker",
+                    "inspect",
+                    "-f",
+                    "{{with .NetworkSettings.Networks.bridge}}{{.IPAddress}}{{end}}",
+                    container_id,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            return result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"bridge lookup failed: {exc}")
+            return None
+
+    @staticmethod
+    def kill_stale(image: str, log: Callable[[str], None] = print) -> None:
+        """Remove this process's containers and orphans in its PID namespace for image."""
+        scope = _scope()
+        if not scope:
+            return
+        try:
+            listing = subprocess.run(
+                [
+                    "docker",
+                    "ps",
+                    "-a",
+                    "--no-trunc",
+                    "--filter",
+                    f"ancestor={image}",
+                    "--filter",
+                    f"label={_SCOPE}={scope}",
+                    "--format",
+                    '{{.ID}} {{.Label "' + _OWNER + '"}}',
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            ids = []
+            for line in listing.stdout.splitlines():
+                cid, _, owner = line.partition(" ")
+                if owner.isdecimal() and (int(owner) == os.getpid() or _owner_dead(int(owner))):
+                    ids.append(cid)
+            if ids:
+                subprocess.run(
+                    ["docker", "rm", "-f", *ids], capture_output=True, check=True, timeout=30
+                )
+                log(f"removed {len(ids)} stale container(s)")
+        except (OSError, subprocess.SubprocessError) as exc:
+            log(f"container cleanup failed: {exc}")
+
     def start(self) -> None:
         if self.container_id is not None:
             raise ViceContainerError("already started")
@@ -288,6 +372,8 @@ class ViceContainer:
             self.name,  # type: ignore[list-item]
             *self._publish_args(),
         ]
+        if scope := _scope():
+            cmd += ["--label", f"{_SCOPE}={scope}", "--label", f"{_OWNER}={os.getpid()}"]
         cmd += ["--tmpfs", HOME, "-e", f"HOME={HOME}"]
         if self.entrypoint is not None:
             cmd += ["--entrypoint", self.entrypoint]

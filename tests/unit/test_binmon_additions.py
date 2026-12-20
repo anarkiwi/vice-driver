@@ -191,3 +191,57 @@ def test_wait_for_checkpoint_returns_on_hit_then_stop() -> None:
     s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, 0x11, _info(3, True)))
     s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, OPCODE.STOPPED))
     bm.wait_for_checkpoint(3, timeout=1.0)
+
+
+def test_wait_for_checkpoints_collects_hits_and_restores_timeout():
+    bm, sock = _make_bm()
+    sock.settimeout(9)
+    sock.recv_queue.extend(_resp_bytes(1, OPCODE.EXIT))
+    for number, hit in [(3, True), (4, False), (5, True), (9, True)]:
+        sock.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, 0x11, _info(number, hit)))
+    sock.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, OPCODE.STOPPED))
+    assert bm.wait_for_checkpoints([3, 4, 5]) == {3, 5}
+    assert _requests(sock.sent) == [(OPCODE.EXIT, b"")]
+    assert sock.gettimeout() == 9
+
+
+def test_wait_for_checkpoints_requires_matching_stop():
+    bm, sock = _make_bm()
+    with pytest.raises(ValueError):
+        bm.wait_for_checkpoints([])
+    for stop in (OPCODE.STOPPED, OPCODE.JAM):
+        sock.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, 0x11, _info(9, True)))
+        sock.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, stop))
+        with pytest.raises(BinmonError, match="elsewhere"):
+            bm.wait_for_checkpoints([3])
+    with pytest.raises(BinmonError, match="timed out"):
+        bm.wait_for_checkpoints([3])
+
+
+def test_snapshot_wire_and_restored_pc():
+    bm, sock = _make_bm()
+    sock.recv_queue.extend(_resp_bytes(1, OPCODE.DUMP))
+    sock.recv_queue.extend(_resp_bytes(2, OPCODE.UNDUMP, b"\x34\x12"))
+    sock.recv_queue.extend(_resp_bytes(3, OPCODE.UNDUMP))
+    bm.save_snapshot("x.vsf")
+    assert bm.load_snapshot("x.vsf") == 0x1234
+    assert bm.load_snapshot("y.vsf") is None
+    assert _requests(sock.sent) == [
+        (0x41, b"\0\0\x05x.vsf"),
+        (0x42, b"\x05x.vsf"),
+        (0x42, b"\x05y.vsf"),
+    ]
+
+
+def test_rendered_recording_wire():
+    bm, sock = _make_bm()
+    for request in range(1, 4):
+        sock.recv_queue.extend(_resp_bytes(request, OPCODE.VIDEO_RECORD))
+    bm.video_record_rendered("a.mp4")
+    bm.video_pause()
+    bm.video_resume()
+    assert _requests(sock.sent) == [
+        (0x79, b"\x02\xd0\x02\x05a.mp4"),
+        (0x79, b"\x03"),
+        (0x79, b"\x04"),
+    ]
