@@ -13,8 +13,8 @@ keyboard buffer.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import NamedTuple
 
 # Custom-key sentinels (RESTORE / CAPS / 4080) use negative row values.
 # Included for completeness; not part of the standard 8x8 matrix.
@@ -23,141 +23,94 @@ ROW_CAPSLOCK = -4
 ROW_4080COLUMN = -5
 
 
-@dataclass(frozen=True)
-class _Key:
-    name: str
-    row: int
-    col: int
+class MatrixKey(NamedTuple):
+    """Canonical key name followed by aliases and the two KERNAL PETSCII codes."""
+
+    names: str
+    plain: int | None
+    shifted: int | None
 
 
-# Canonical (row, col, name) for the C64 keyboard matrix.
-# Order matches mon_keymatrix.c:c64_keys.
-_CANONICAL: tuple[_Key, ...] = (
-    # Row 0: INST/DEL, RETURN, CRSR LR, F7, F1, F3, F5, CRSR UD
-    _Key("INSTDEL", 0, 0),
-    _Key("RETURN", 0, 1),
-    _Key("CRSRLR", 0, 2),
-    _Key("F7", 0, 3),
-    _Key("F1", 0, 4),
-    _Key("F3", 0, 5),
-    _Key("F5", 0, 6),
-    _Key("CRSRUD", 0, 7),
-    # Row 1: 3 W A 4 Z S E LSHIFT
-    _Key("3", 1, 0),
-    _Key("W", 1, 1),
-    _Key("A", 1, 2),
-    _Key("4", 1, 3),
-    _Key("Z", 1, 4),
-    _Key("S", 1, 5),
-    _Key("E", 1, 6),
-    _Key("LSHIFT", 1, 7),
-    # Row 2: 5 R D 6 C F T X
-    _Key("5", 2, 0),
-    _Key("R", 2, 1),
-    _Key("D", 2, 2),
-    _Key("6", 2, 3),
-    _Key("C", 2, 4),
-    _Key("F", 2, 5),
-    _Key("T", 2, 6),
-    _Key("X", 2, 7),
-    # Row 3: 7 Y G 8 B H U V
-    _Key("7", 3, 0),
-    _Key("Y", 3, 1),
-    _Key("G", 3, 2),
-    _Key("8", 3, 3),
-    _Key("B", 3, 4),
-    _Key("H", 3, 5),
-    _Key("U", 3, 6),
-    _Key("V", 3, 7),
-    # Row 4: 9 I J 0 M K O N
-    _Key("9", 4, 0),
-    _Key("I", 4, 1),
-    _Key("J", 4, 2),
-    _Key("0", 4, 3),
-    _Key("M", 4, 4),
-    _Key("K", 4, 5),
-    _Key("O", 4, 6),
-    _Key("N", 4, 7),
-    # Row 5: + P L - . : @ ,
-    _Key("PLUS", 5, 0),
-    _Key("P", 5, 1),
-    _Key("L", 5, 2),
-    _Key("MINUS", 5, 3),
-    _Key("PERIOD", 5, 4),
-    _Key("COLON", 5, 5),
-    _Key("AT", 5, 6),
-    _Key("COMMA", 5, 7),
-    # Row 6: pound * ; CLR/HOME RSHIFT = up-arrow /
-    _Key("POUND", 6, 0),
-    _Key("STAR", 6, 1),
-    _Key("SEMICOLON", 6, 2),
-    _Key("CLRHOME", 6, 3),
-    _Key("RSHIFT", 6, 4),
-    _Key("EQUALS", 6, 5),
-    _Key("UPARROW", 6, 6),
-    _Key("SLASH", 6, 7),
-    # Row 7: 1 left-arrow CTRL 2 SPACE CBM Q RUNSTOP
-    _Key("1", 7, 0),
-    _Key("LEFTARROW", 7, 1),
-    _Key("CTRL", 7, 2),
-    _Key("2", 7, 3),
-    _Key("SPACE", 7, 4),
-    _Key("CBM", 7, 5),
-    _Key("Q", 7, 6),
-    _Key("RUNSTOP", 7, 7),
+# Row-major order, PA line first and PB line second.
+MATRIX = (
+    MatrixKey("INSTDEL DEL INST BACKSPACE BS", 20, 148),
+    MatrixKey("RETURN ENTER RTN", 13, 141),
+    MatrixKey("CRSRLR CR RIGHT", 29, 157),
+    MatrixKey("F7", 136, 140),
+    MatrixKey("F1", 133, 137),
+    MatrixKey("F3", 134, 138),
+    MatrixKey("F5", 135, 139),
+    MatrixKey("CRSRUD CD DOWN", 17, 145),
+    MatrixKey("3", 51, 35),
+    MatrixKey("W", 87, 215),
+    MatrixKey("A", 65, 193),
+    MatrixKey("4", 52, 36),
+    MatrixKey("Z", 90, 218),
+    MatrixKey("S", 83, 211),
+    MatrixKey("E", 69, 197),
+    MatrixKey("LSHIFT SHIFT LEFTSHIFT", None, None),
+    MatrixKey("5", 53, 37),
+    MatrixKey("R", 82, 210),
+    MatrixKey("D", 68, 196),
+    MatrixKey("6", 54, 38),
+    MatrixKey("C", 67, 195),
+    MatrixKey("F", 70, 198),
+    MatrixKey("T", 84, 212),
+    MatrixKey("X", 88, 216),
+    MatrixKey("7", 55, 39),
+    MatrixKey("Y", 89, 217),
+    MatrixKey("G", 71, 199),
+    MatrixKey("8", 56, 40),
+    MatrixKey("B", 66, 194),
+    MatrixKey("H", 72, 200),
+    MatrixKey("U", 85, 213),
+    MatrixKey("V", 86, 214),
+    MatrixKey("9", 57, 41),
+    MatrixKey("I", 73, 201),
+    MatrixKey("J", 74, 202),
+    MatrixKey("0", 48, 48),
+    MatrixKey("M", 77, 205),
+    MatrixKey("K", 75, 203),
+    MatrixKey("O", 79, 207),
+    MatrixKey("N", 78, 206),
+    MatrixKey("PLUS", 43, 219),
+    MatrixKey("P", 80, 208),
+    MatrixKey("L", 76, 204),
+    MatrixKey("MINUS", 45, 221),
+    MatrixKey("PERIOD DOT", 46, 62),
+    MatrixKey("COLON", 58, 91),
+    MatrixKey("AT", 64, 186),
+    MatrixKey("COMMA", 44, 60),
+    MatrixKey("POUND STERLING", 92, 169),
+    MatrixKey("STAR TIMES ASTERISK", 42, 192),
+    MatrixKey("SEMICOLON SEMI", 59, 93),
+    MatrixKey("CLRHOME CLR HOME", 19, 147),
+    MatrixKey("RSHIFT RIGHTSHIFT", None, None),
+    MatrixKey("EQUALS EQ", 61, 61),
+    MatrixKey("UPARROW UP EXPONENT", 94, 222),
+    MatrixKey("SLASH", 47, 63),
+    MatrixKey("1", 49, 33),
+    MatrixKey("LEFTARROW LEFT", 95, 95),
+    MatrixKey("CTRL", None, None),
+    MatrixKey("2", 50, 34),
+    MatrixKey("SPACE SP", 32, 160),
+    MatrixKey("CBM COMMODORE", None, None),
+    MatrixKey("Q", 81, 209),
+    MatrixKey("RUNSTOP STOP RUN", 3, 131),
 )
 
-
-# Aliases (lookup names that resolve to the same row/col as a canonical key).
-# Lower-case lookup is automatic; this table covers shorthand and synonyms.
-_ALIASES: dict[str, str] = {
-    "DEL": "INSTDEL",
-    "INST": "INSTDEL",
-    "BACKSPACE": "INSTDEL",
-    "BS": "INSTDEL",
-    "ENTER": "RETURN",
-    "RTN": "RETURN",
-    "CR": "CRSRLR",
-    "RIGHT": "CRSRLR",
-    "CD": "CRSRUD",
-    "DOWN": "CRSRUD",
-    "SHIFT": "LSHIFT",
-    "LEFTSHIFT": "LSHIFT",
-    "RIGHTSHIFT": "RSHIFT",
-    "DOT": "PERIOD",
-    "STERLING": "POUND",
-    "TIMES": "STAR",
-    "ASTERISK": "STAR",
-    "SEMI": "SEMICOLON",
-    "CLR": "CLRHOME",
-    "HOME": "CLRHOME",
-    "EQ": "EQUALS",
-    "UP": "UPARROW",
-    "EXPONENT": "UPARROW",
-    "LEFT": "LEFTARROW",
-    "SP": "SPACE",
-    "COMMODORE": "CBM",
-    "STOP": "RUNSTOP",
-    "RUN": "RUNSTOP",
-}
-
-
-# Public KEY namespace: KEY.A, KEY.LSHIFT, KEY.LEFTARROW, etc.
-# SimpleNamespace lets pyright treat arbitrary attribute access as Any
-# rather than raising reportAttributeAccessIssue (which a plain class
-# does, even when the attributes are populated dynamically below).
 _NAME_TO_RC: dict[str, tuple[int, int]] = {}
-_kv: dict[str, tuple[int, int]] = {}
-for _k in _CANONICAL:
-    _NAME_TO_RC[_k.name] = (_k.row, _k.col)
-    _kv[_k.name] = (_k.row, _k.col)
-for _alias, _target in _ALIASES.items():
-    _NAME_TO_RC[_alias] = _NAME_TO_RC[_target]
-    _kv[_alias] = _NAME_TO_RC[_target]
-KEY = SimpleNamespace(**_kv)
-
-
-_CANONICAL_NAMES: frozenset[str] = frozenset(k.name for k in _CANONICAL)
+_ALIASES: dict[str, str] = {}
+_TYPE_TABLE: dict[str, tuple[str, ...]] = {}
+for _index, _key in enumerate(MATRIX):
+    _name, *_aliases = _key.names.split()
+    for _alias in (_name, *_aliases):
+        _NAME_TO_RC[_alias] = divmod(_index, 8)
+        _ALIASES[_alias] = _name
+    for _code, _chord in ((_key.plain, (_name,)), (_key.shifted, ("LSHIFT", _name))):
+        if _code is not None and (32 <= _code <= 91 or _code == 93):
+            _TYPE_TABLE.setdefault(chr(_code), _chord)
+KEY = SimpleNamespace(**_NAME_TO_RC)
 
 
 def lookup(name: str) -> tuple[int, int]:
@@ -173,7 +126,7 @@ def canonical_name(name: str) -> str:
     form. Raises KeyError if unknown."""
     up = name.upper()
     up = _ALIASES.get(up, up)
-    if up not in _CANONICAL_NAMES:
+    if up not in _NAME_TO_RC:
         raise KeyError(f"unknown key name: {name!r}")
     return up
 
@@ -181,87 +134,6 @@ def canonical_name(name: str) -> str:
 def chord_to_keys(*names: str) -> list[tuple[int, int]]:
     """Convert symbolic key names to a list of (row, col) ready for keymatrix_tap."""
     return [lookup(n) for n in names]
-
-
-# ---- typing strings via the matrix --------------------------------------
-#
-# Programs that read input by polling the keymatrix directly (rather
-# than going through the KERNAL ASCII layer) accept the chords below.
-# Only PETSCII characters that map to a single key (optionally with
-# SHIFT) are typeable this way.
-
-# Map each printable ASCII character to a list of key-names whose matrix
-# bits must be set together to produce that screen character on a stock
-# C64. None of these need C= (CBM) — they are the standard PETSCII
-# typing layout. SHIFT+letter on a C64 with the upper/graphics charset
-# produces graphic chars, not lower-case letters; programs that display
-# uppercase letters see them produced by unshifted letter keys.
-
-_TYPE_TABLE: dict[str, tuple[str, ...]] = {
-    " ": ("SPACE",),
-    "A": ("A",),
-    "B": ("B",),
-    "C": ("C",),
-    "D": ("D",),
-    "E": ("E",),
-    "F": ("F",),
-    "G": ("G",),
-    "H": ("H",),
-    "I": ("I",),
-    "J": ("J",),
-    "K": ("K",),
-    "L": ("L",),
-    "M": ("M",),
-    "N": ("N",),
-    "O": ("O",),
-    "P": ("P",),
-    "Q": ("Q",),
-    "R": ("R",),
-    "S": ("S",),
-    "T": ("T",),
-    "U": ("U",),
-    "V": ("V",),
-    "W": ("W",),
-    "X": ("X",),
-    "Y": ("Y",),
-    "Z": ("Z",),
-    "0": ("0",),
-    "1": ("1",),
-    "2": ("2",),
-    "3": ("3",),
-    "4": ("4",),
-    "5": ("5",),
-    "6": ("6",),
-    "7": ("7",),
-    "8": ("8",),
-    "9": ("9",),
-    # Punctuation that is on a single key:
-    "+": ("PLUS",),
-    "-": ("MINUS",),
-    ".": ("PERIOD",),
-    ",": ("COMMA",),
-    ":": ("COLON",),
-    ";": ("SEMICOLON",),
-    "@": ("AT",),
-    "*": ("STAR",),
-    "/": ("SLASH",),
-    "=": ("EQUALS",),
-    # SHIFT-modified characters:
-    "!": ("LSHIFT", "1"),
-    '"': ("LSHIFT", "2"),
-    "#": ("LSHIFT", "3"),
-    "$": ("LSHIFT", "4"),
-    "%": ("LSHIFT", "5"),
-    "&": ("LSHIFT", "6"),
-    "'": ("LSHIFT", "7"),
-    "(": ("LSHIFT", "8"),
-    ")": ("LSHIFT", "9"),
-    "<": ("LSHIFT", "COMMA"),
-    ">": ("LSHIFT", "PERIOD"),
-    "?": ("LSHIFT", "SLASH"),
-    "[": ("LSHIFT", "COLON"),
-    "]": ("LSHIFT", "SEMICOLON"),
-}
 
 
 def text_to_chords(text: str) -> list[tuple[str, ...]]:
