@@ -9,7 +9,7 @@ screen grab of *any* C64 program regardless of how it draws.
 
 DISPLAY_GET response body::
 
-    u32  length of the field block that follows (== 17 here)
+    u32  length of the field block that follows (13 or 17, depending on server)
     u16  debug_width      full bitmap width  (incl. border)
     u16  debug_height     full bitmap height
     u16  x_offset         left edge of the inner (no-border) area
@@ -35,8 +35,7 @@ import struct
 import zlib
 from dataclasses import dataclass
 
-# Bytes of the DISPLAY_GET field block (debug_width .. bitmap length), i.e. the
-# value the server reports in the leading u32. The bitmap starts at 4 + this.
+# Bytes from debug_width through bitmap length.
 DISPLAY_FIELD_BYTES = 17
 
 RGB = tuple  # (int, int, int)
@@ -54,6 +53,7 @@ class DisplaySnapshot:
     inner_height: int
     bits_per_pixel: int
     bitmap: bytes  # debug_width * debug_height indexed bytes
+    padded_pixels: int = 0
 
     def to_rgb(
         self, palette: list[tuple[int, int, int]], crop_inner: bool = False
@@ -102,11 +102,16 @@ def parse_display_response(body: bytes) -> DisplaySnapshot:
     dw, dh, xo, yo, iw, ih = struct.unpack_from("<HHHHHH", body, 4)
     bpp = body[16]
     bitmap_len = struct.unpack_from("<I", body, 17)[0]
-    start = 4 + field_len
+    # VICE 3.10 omits the length word from both its field and response sizes.
+    start = 4 + max(field_len, DISPLAY_FIELD_BYTES)
     bitmap = body[start : start + bitmap_len]
+    padded = 0
+    if field_len == 13 and bitmap_len == dw * dh and len(bitmap) == bitmap_len - 4:
+        padded = 4
+        bitmap += bytes(padded)
     if len(bitmap) != bitmap_len:
         raise ValueError(f"display bitmap truncated: {len(bitmap)} of {bitmap_len}")
-    return DisplaySnapshot(dw, dh, xo, yo, iw, ih, bpp, bitmap)
+    return DisplaySnapshot(dw, dh, xo, yo, iw, ih, bpp, bitmap, padded)
 
 
 def parse_palette_response(body: bytes) -> list[tuple[int, int, int]]:
