@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.11.0]
+
+### Added
+
+- Run `Vice(backend="native")` or `native_monitor(machine)` through the optional vagrant-moses backend.
+- Run shared execution and tracker client checks on native and Docker backends.
+
 ## [0.10.0]
 
 ### Added

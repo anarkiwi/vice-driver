@@ -1,4 +1,4 @@
-"""A stopped emulator in a Docker container with a connected binmon client.
+"""A stopped native or Docker emulator with a connected binmon client.
 
 :class:`Vice` starts a :class:`ViceContainer` with true drive emulation on the
 units it is given, sound off and a fixed random seed, connects a :class:`BinMon`
@@ -8,9 +8,11 @@ that keeps the CPU halted between commands, and stops the container on close.
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 from .binmon import HISTORY_MAX, MEMSPACE_DRIVE8, MEMSPACE_MAIN, OPCODE, BinMon, BinmonError
+from .native import native_monitor
 from .vice_docker import DRIVE_TYPE, ViceContainer, ViceContainerError
 
 if TYPE_CHECKING:
@@ -34,11 +36,13 @@ def memspace(unit: Optional[int]) -> int:
 
 
 class Vice:
-    """An emulator container and its binmon client ``mon``, the CPU stopped.
+    """An emulator and its binmon client ``mon``, the CPU stopped.
 
     ``drives`` maps units to ``(model, host image path)``; images are mounted
     read-write and written back when :meth:`close` quits the emulator. Other
-    keywords go to :class:`ViceContainer` (e.g. ``image``, ``network``)."""
+    keywords go to :class:`ViceContainer` (e.g. ``image``, ``network``).
+    Select ``backend="native"`` to use a local C64, optionally supplying
+    a preconfigured ``native_machine`` from vagrant-moses."""
 
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
@@ -48,9 +52,29 @@ class Vice:
         timeout: float = 60.0,
         warp: bool = True,
         extra: Iterable[str] = (),
+        *,
+        backend: str = "vice",
+        native_machine: Any = None,
         **container: Any,
     ) -> None:
         self.machine, self.drives = machine, dict(drives or {})
+        self._names: dict[int, dict[str, int]] = {}
+        self._native = ExitStack()
+        if backend == "native":
+            if machine != "x64sc" or extra or container or not warp:
+                raise ValueError("native backend requires C64 and no VICE options")
+            self.container = None
+            self.mon = self._native.enter_context(
+                native_monitor(
+                    native_machine,
+                    history=min(history_lines, HISTORY_MAX),
+                    auto_resume=False,
+                    drives=self.drives,
+                )
+            )
+            return
+        if backend != "vice" or native_machine is not None:
+            raise ValueError("select backend='native' for a local machine or 'vice' for Docker")
         options: dict[str, Any] = {
             "emulator": machine,
             "drives": self.drives,
@@ -63,7 +87,6 @@ class Vice:
             "binmon_port": None,
         }
         self.container = ViceContainer(**(options | container))
-        self._names: dict[int, dict[str, int]] = {}
         self.container.start()
         try:
             host, port = self.container.binmon_address()
@@ -74,6 +97,7 @@ class Vice:
             raise
 
     def _connect(self, timeout: float) -> None:
+        assert self.container is not None
         attempts = max(1, int(timeout / CONNECT_RETRY))
         deadline = time.monotonic() + timeout
         try:
@@ -86,7 +110,7 @@ class Vice:
 
     @property
     def port(self) -> int:
-        """The host port the binmon client is connected to."""
+        """The host port of the monitor, zero for the native backend."""
         return self.mon.port
 
     def names(self, space: int) -> dict[str, int]:
@@ -122,6 +146,9 @@ class Vice:
 
     def close(self, timeout: float = 30.0) -> None:
         """Quit (attached images are written back), then stop the container."""
+        if self.container is None:
+            self._native.close()
+            return
         try:
             if self.mon.connected:
                 self.mon.quit()
