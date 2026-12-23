@@ -26,11 +26,11 @@ jobs:
       - name: Install package + dev extras
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev,native]" defmon-driver sidwizard-driver
       - name: Run unit tests with coverage gate (>=85%)
         # pyproject.toml's addopts already include --cov=vice_driver
         # --cov-fail-under=85, so a bare `pytest` enforces the gate.
-        run: pytest -ra
+        run: pytest -ra -n auto --dist=worksteal
       - name: Smoke-import package
         run: python -c "import vice_driver; print(vice_driver.__version__)"
 
@@ -92,7 +92,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install package + dev extras
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev]" defmon-driver sidwizard-driver
       - name: Pull emulator image
         run: docker pull anarkiwi/asid-vice:latest
       - name: Emulator tests in Docker

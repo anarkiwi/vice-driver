@@ -13,9 +13,9 @@ binmon-extended VICE container. (The companion
 [`defmon-driver`](https://github.com/anarkiwi/defmon-driver) package
 builds defMON-specific automation on top of this library.)
 
-The driver itself is pure-Python with **no runtime dependencies** beyond
-the standard library. It speaks the asid-vice binary monitor protocol
-over a single TCP socket per connection.
+The Python driver uses the standard library to speak the binary monitor
+protocol over TCP. The optional [native backend](docs/native.md) drives
+a local vagrant-moses C64 over a private socket pair.
 
 ## Capabilities
 
@@ -53,7 +53,7 @@ over a single TCP socket per connection.
 ## Requirements
 
 - Python ≥ 3.12, Linux
-- Docker. The default image is the published
+- Docker for the VICE backend. The default image is the published
   [`anarkiwi/asid-vice:latest`](https://hub.docker.com/r/anarkiwi/asid-vice)
   (pulled automatically on first run, or `docker pull anarkiwi/asid-vice:latest`).
   It is the full GTK3 (X11) build; its entrypoint auto-starts `Xvfb`, so binmon
@@ -65,6 +65,7 @@ over a single TCP socket per connection.
 
 ```sh
 pip install vice-driver
+pip install 'vice-driver[native]'  # for local C64 execution
 pip install 'vice-driver[numpy]'   # for vice_driver.history and Vice.history
 ```
 

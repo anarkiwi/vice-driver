@@ -36,6 +36,7 @@ from .display import (
 )
 from .expect import Expect, ExpectPredicate, verify
 from .keys import KEY, canonical_name, chord_to_keys, lookup, text_to_chords
+from .native import native_monitor
 from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii
 from .vice import Vice, memspace
 from .vice_docker import DiskMount, ViceContainer, ViceContainerError
@@ -59,6 +60,7 @@ __all__ = [
     "chord_to_keys",
     "lookup",
     "memspace",
+    "native_monitor",
     "parse_display_response",
     "parse_palette_response",
     "parse_screen_response",
@@ -68,4 +70,4 @@ __all__ = [
     "write_png",
 ]
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"

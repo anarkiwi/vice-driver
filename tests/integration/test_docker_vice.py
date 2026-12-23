@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from vice_driver.binmon import MEMSPACE_MAIN
+from vice_driver.binmon import MEMSPACE_MAIN, RELEASE_OBSERVED, TAP_MODE_OBSERVED
 from vice_driver.history import accesses
 from vice_driver.vice import Vice, memspace
 from vice_driver.vice_docker import ViceContainer
@@ -34,10 +34,10 @@ def _image_present() -> bool:
     return r.returncode == 0
 
 
-pytestmark = [
-    pytest.mark.docker,
-    pytest.mark.skipif(not _image_present(), reason=f"docker or {IMAGE} not available"),
-]
+AVAILABLE = pytest.mark.skipif(not _image_present(), reason=f"docker or {IMAGE} not available")
+BACKENDS = pytest.mark.parametrize(
+    "backend", [pytest.param("vice", marks=[pytest.mark.docker, AVAILABLE]), "native"]
+)
 
 # lda $c100 / sta $c101 / inc $c100 / jmp $c000
 # the screen codes of " 1234", printed once DS reports the N command done with no error
@@ -56,9 +56,14 @@ def _wait_for_screen(v: Vice, text: bytes, timeout: float) -> bool:
     return False
 
 
-def test_main_cpu_run_until_history_and_accesses() -> None:
-    with Vice(image=IMAGE, timeout=60) as v:
-        assert v.mon.vice_info()[:2] >= (3, 0)
+@BACKENDS
+def test_main_cpu_run_until_history_and_accesses(backend: str) -> None:
+    if backend == "native":
+        pytest.importorskip("vagrant_moses")
+    options = {"image": IMAGE} if backend == "vice" else {}
+    with Vice(backend=backend, timeout=60, **options) as v:
+        if backend == "vice":
+            assert v.mon.vice_info()[:2] >= (3, 0)
         v.mon.mem_set(0xC000, LOOP)
         v.mon.mem_set(0xC100, b"\x41")
         v.set_registers(MEMSPACE_MAIN, pc=0xC000)
@@ -73,6 +78,33 @@ def test_main_cpu_run_until_history_and_accesses() -> None:
         assert v.clock(MEMSPACE_MAIN) == int(h["clock"][-1])
 
 
+@BACKENDS
+def test_tracker_clients(backend: str) -> None:
+    defmon = pytest.importorskip("defmon_driver.defmon")
+    wizard = pytest.importorskip("sidwizard_driver.sidwizard")
+    if backend == "native":
+        pytest.importorskip("vagrant_moses")
+    options = {"image": IMAGE} if backend == "vice" else {}
+    with Vice(backend=backend, **options) as v:
+        mon = v.mon
+        mon.mem_set(
+            0xC000, bytes.fromhex("78 a9 ff 8d 02 dc a9 00 8d 00 dc ad 01 dc 8d 00 04 4c 0b c0")
+        )
+        v.set_registers(0, pc=0xC000)
+        assert v.run_until(0, 0xC00B, 5)
+        editor = defmon.Defmon(mon)
+        tracker = wizard.Sidwizard(mon)
+        start = tracker.cycle()
+        mon.auto_resume = True
+        tap = editor.tap("A", mode=TAP_MODE_OBSERVED, settle=0, require_observed=True)
+        assert tap.release_reason == RELEASE_OBSERVED
+        assert tap.cia1_reads_sampling == 1
+        assert editor.screen().cols == 40
+        assert tracker.cycle() > start
+
+
+@pytest.mark.docker
+@AVAILABLE
 def test_x128_drive_park_and_image_write_back() -> None:
     BUILD.mkdir(parents=True, exist_ok=True)
     image = BUILD / "x128-1581.d81"
