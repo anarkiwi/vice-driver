@@ -45,3 +45,12 @@ install `.[dev,native]`, `defmon-driver` and `sidwizard-driver`. Pull
 `anarkiwi/asid-vice:latest` and run
 `pytest -n auto --dist=worksteal tests/integration --no-cov`.
 The client check uses a matrix-scanning fixture that requires no editor binaries.
+
+## Editor sessions
+
+For native sessions with original release disks, set `SIDWIZARD_D64` to
+the SID-Wizard 1.94 disk 1 image and `DEFMON_D64` to defMON 20201008.
+Run `pytest -n auto --dist=worksteal tests/integration/test_editors.py --no-cov`.
+These optional tests start the first PRG through BASIC with real ROMs.
+They check SID-Wizard's menu and live SWM1 header, and verify that
+defMON displays its voice editor and samples the injected RUN/STOP key.
