@@ -39,7 +39,7 @@ class Vice:
     """An emulator and its binmon client ``mon``, the CPU stopped.
 
     ``drives`` maps units to ``(model, host image path)``; images are mounted
-    read-write and written back when :meth:`close` quits the emulator. Other
+    read-write. Flush guest firmware caches before :meth:`close`. Other
     keywords go to :class:`ViceContainer` (e.g. ``image``, ``network``).
     Select ``backend="native"`` to use a local C64, optionally supplying
     a preconfigured ``native_machine`` from vagrant-moses."""
@@ -145,7 +145,7 @@ class Vice:
         return self.mon.run_until(addr, space, timeout)
 
     def close(self, timeout: float = 30.0) -> None:
-        """Quit (attached images are written back), then stop the container."""
+        """Write back completed disk I/O by quitting VICE, then stop the container."""
         if self.container is None:
             self._native.close()
             return
