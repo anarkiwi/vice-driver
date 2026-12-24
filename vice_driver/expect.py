@@ -4,7 +4,7 @@ When driving a 6502 program through asid-vice, the typical pattern is
 "perform an action, then assert that some memory byte changed". The
 :class:`Expect` dataclass packages the polling predicate and timeout,
 and :func:`verify` runs the poll and returns ``(ok, last_byte_seen)``
-so the caller can surface the observed value in a clear error message
+so the caller can name that byte in a clear error message
 without an extra mem_get.
 
 These primitives are transport-agnostic: they work whether the action
@@ -14,11 +14,11 @@ set + run.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from typing import Callable, Union
 
 from .binmon import BinMon
+from .clock import clock_of
 
 # Either an exact u8 to match, or a callable taking the observed byte
 # and returning True iff the desired state has been reached.
@@ -53,14 +53,15 @@ def verify(bm: BinMon, expect: Expect) -> tuple[bool, int]:
 
     Returns ``(ok, last_byte_seen)`` — the second element is the byte
     value observed on the final read, so callers can surface it in
-    error messages without an extra ``mem_get``.
+    error messages without an extra ``mem_get``. ``bm.clock`` times the wait.
     """
-    deadline = time.monotonic() + expect.timeout
+    clock = clock_of(bm)
+    deadline = clock.monotonic() + expect.timeout
     observed = bm.mem_get(expect.addr, expect.addr)[0]
     if _matches(expect.want, observed):
         return True, observed
-    while time.monotonic() < deadline:
-        time.sleep(expect.poll_interval)
+    while clock.monotonic() < deadline:
+        clock.sleep(expect.poll_interval)
         observed = bm.mem_get(expect.addr, expect.addr)[0]
         if _matches(expect.want, observed):
             return True, observed

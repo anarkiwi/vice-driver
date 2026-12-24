@@ -10,11 +10,10 @@ Two coverage layers, selected by ``granularity`` at construction time:
    drain. Install is held under ``bm.halted()`` because each
    newly-installed watchpoint adds per-instruction comparison overhead
    to warp emulation between calls — auto-resumed installs are
-   ``O(N²)``; the halted install path covers a full 45,000-byte range
-   in ~11s.
+   ``O(N²)``; halted ones are linear.
 
-2. ``"page"`` — one checkpoint per 256-byte page. Cheap (~200 ms
-   install) but gives only page-level resolution; the per-PC question
+2. ``"page"`` — one checkpoint per 256-byte page. Cheap to
+   install but gives only page-level resolution; the per-PC question
    "which bytes in this page are code?" requires cpuhistory drains,
    which a busy IRQ can evict before drain.
 
@@ -26,7 +25,6 @@ investigation.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -36,6 +34,7 @@ from .binmon import (
     MEMSPACE_MAIN,
     BinMon,
 )
+from .clock import clock_of
 
 Granularity = Literal["byte", "page"]
 
@@ -81,9 +80,7 @@ class Coverage:
                 ...
 
     Construction is cheap; ``install()`` (called by ``__enter__``) does
-    the bulk work. In byte mode that's ~11 s over the default
-    $1000-$BFFF band (45,056 checkpoints) under ``bm.halted()``. In
-    page mode it's ~200 ms over the same range (176 checkpoints).
+    the bulk work under ``bm.halted()``, one round trip per checkpoint.
     """
 
     def __init__(
@@ -146,9 +143,8 @@ class Coverage:
 
     def _install_byte(self) -> None:
         # Halted install: with N watchpoints, every emulated instruction does
-        # ~N comparisons. Auto-resumed installs blow up to O(N²) — smoke
-        # measured 560 s for 4096 cps (137 ms/cp). Halted installs run
-        # socket-RTT-bound (~0.25 ms/cp → ~11 s for 45,056 cps).
+        # ~N comparisons. Auto-resumed installs blow up to O(N²);
+        # halted installs are bound by the socket round trip.
         #
         # silent=True (asid-vice extension): VICE increments hit_count on
         # hit but emits no CHECKPOINT_INFO event and runs no per-hit
@@ -192,9 +188,7 @@ class Coverage:
         """Delete every checkpoint we installed. Idempotent.
 
         Held under ``bm.halted()`` because per-delete VICE-side work
-        is non-trivial; smoke measured 62 s for 4096 deletes under halt
-        (15 ms/delete vs 0.25 ms/install — VICE's checkpoint table
-        delete path is slower than its insert path).
+        is non-trivial: its checkpoint table deletes slower than it inserts.
 
         ``drop_only=True`` skips the VICE round-trips entirely and only
         clears the Python-side checknum map. Use this when the VICE
@@ -233,9 +227,7 @@ class Coverage:
         about the key meaning, but ``measure()`` derives ``page_hits``
         / ``executed_pcs`` from the granularity-dependent shape.
 
-        ~50 ms for the default $1000-$BFFF page range (176 entries);
-        ~250 ms for the byte-granular equivalent (45,056 entries). Both
-        are a single binmon round-trip.
+        Either granularity takes a single binmon round-trip.
         """
         checknum_to_key = {cn: k for k, cn in self._key_to_checknum.items()}
         out: dict[int, int] = {}
@@ -282,9 +274,9 @@ class Coverage:
     ) -> ActionCoverage:
         """Snapshot before, run action, drain cpuhistory, settle, drain again.
 
-        ``settle``: seconds of wall time to wait after ``action()`` returns
+        ``settle``: seconds of ``bm.clock`` to wait after ``action()`` returns
         before the after-snapshot. Some actions queue work into the
-        next IRQ frame; warp x64sc burns plenty of cycles in 200 ms.
+        next IRQ frame, which the default covers under warp.
         Pass a larger value (e.g. 0.6) for transitions that need an
         IRQ frame to settle.
 
@@ -304,7 +296,7 @@ class Coverage:
         action()
         immediate_hist = self.bm.cpuhistory_get(count=self.history_count, memspace=self.memspace)
         if settle > 0:
-            time.sleep(settle)
+            clock_of(self.bm).sleep(settle)
 
         after_hist = self.bm.cpuhistory_get(count=self.history_count, memspace=self.memspace)
         after = self.snapshot_hits()

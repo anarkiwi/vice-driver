@@ -49,6 +49,8 @@ a local vagrant-moses C64 over a private socket pair.
   page-granularity.
 - **`vice_driver.expect`** — `Expect` dataclass + `verify()` polling
   helper for "did this byte change to X within T seconds" assertions.
+- **`vice_driver.clock`** — `clock_of(monitor)`: the `clock` those waits
+  use, [settable per monitor](#clock) and by default the wall clock.
 
 ## Requirements
 
@@ -142,6 +144,29 @@ firmware to run first. For a 1581, read a different track or issue a track
 cache dump and check drive status before closing. The
 [C128 integration test](tests/integration/test_docker_vice.py) uses a read
 of track 1 after formatting the directory on track 40.
+
+## Clock
+
+`verify()` and `Coverage.measure()` wait on the monitor's `clock`, any object
+with `monotonic()` and `sleep(seconds)`. Set one when waiting has to run an
+emulated machine:
+
+```python
+class MachineClock:
+    def __init__(self, machine, hz):
+        self.machine, self.hz = machine, hz
+
+    def monotonic(self):
+        return self.machine.cycle / self.hz
+
+    def sleep(self, seconds):
+        self.machine.run(int(seconds * self.hz))
+
+monitor.clock = MachineClock(machine, 985248)  # or BinMon(clock=...)
+```
+
+A monitor without a `clock` uses the wall clock. `BinMon` socket timeouts and
+connection retries always do.
 
 ## Testing
 

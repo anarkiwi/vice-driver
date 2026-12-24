@@ -21,12 +21,15 @@ Public surface:
     CHECK_EXEC checkpoints + cpuhistory drains.
   * :mod:`vice_driver.expect` — :class:`Expect` predicate and
     :func:`verify` polling helper for post-action state assertions.
+  * :mod:`vice_driver.clock` — :class:`Clock` protocol and :func:`clock_of`,
+    the clock those waits use.
 
 See ``README.md`` for installation, container setup, and a worked
 "connect → screen-grab → tap a chord" example.
 """
 
 from .binmon import OPCODE, BinMon, BinmonError
+from .clock import Clock, clock_of
 from .coverage import ActionCoverage, Coverage
 from .display import (
     DisplaySnapshot,
@@ -45,6 +48,7 @@ __all__ = [
     "ActionCoverage",
     "BinMon",
     "BinmonError",
+    "Clock",
     "Coverage",
     "DiskMount",
     "DisplaySnapshot",
@@ -58,6 +62,7 @@ __all__ = [
     "ViceContainerError",
     "canonical_name",
     "chord_to_keys",
+    "clock_of",
     "lookup",
     "memspace",
     "native_monitor",
@@ -70,4 +75,4 @@ __all__ = [
     "write_png",
 ]
 
-__version__ = "0.11.1"
+__version__ = "0.12.0"
