@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.12.0]
+
+### Added
+
+- Time `verify()` and `ActionCoverage` waits with the monitor's `clock`, an object with `monotonic()` and `sleep()`. `BinMon(clock=...)` sets it and `vice_driver.clock_of(monitor)` reads it. The default is the wall clock.
+
 ## [0.11.1]
 
 ### Fixed

@@ -21,6 +21,8 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 
+from .clock import Clock
+
 log = logging.getLogger(__name__)
 
 STX = 0x02
@@ -246,16 +248,21 @@ class BinMon:
         port: int = 6502,
         on_event: Optional[Callable[[BinmonResponse], None]] = None,
         auto_resume: bool = True,
+        clock: Clock = time,
     ):
         """auto_resume: if True (default), every call() is followed by an
         EXIT opcode to leave the CPU running. asid-vice halts the CPU for
         every command, so without this the C64 makes no progress between
         polls (the autostart never finishes etc.). Set False if you need
-        precise control over when the CPU runs (e.g. raster checkpoints)."""
+        precise control over when the CPU runs (e.g. raster checkpoints).
+
+        clock: times the waits callers make between commands. Socket
+        timeouts and connection retries always use the wall clock."""
         self.host = host
         self.port = port
         self.on_event = on_event
         self.auto_resume = auto_resume
+        self.clock = clock
         self._sock: Optional[socket.socket] = None
         self._req_id = 0
         self._lock = threading.Lock()
