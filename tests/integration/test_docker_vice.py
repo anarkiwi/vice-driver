@@ -45,6 +45,7 @@ LOOP = bytes([0xAD, 0x00, 0xC1, 0x8D, 0x01, 0xC1, 0xEE, 0x00, 0xC1, 0x4C, 0x00, 
 
 @BACKENDS
 def test_main_cpu_run_until_history_and_accesses(backend: str) -> None:
+    """Check the recorded CPU history and sample at the next loop execution."""
     if backend == "native":
         pytest.importorskip("vagrant_moses")
     options = {"image": IMAGE} if backend == "vice" else {}
@@ -77,6 +78,7 @@ def test_main_cpu_run_until_history_and_accesses(backend: str) -> None:
 
 @BACKENDS
 def test_tracker_clients(backend: str) -> None:
+    """Exercise tracker monitor calls against an isolated CIA reader."""
     defmon = pytest.importorskip("defmon_driver.defmon")
     wizard = pytest.importorskip("sidwizard_driver.sidwizard")
     if backend == "native":
@@ -93,7 +95,7 @@ def test_tracker_clients(backend: str) -> None:
         tracker = wizard.Sidwizard(mon)
         start = tracker.cycle()
         mon.auto_resume = True
-        tap = editor.tap("A", mode=TAP_MODE_OBSERVED, settle=0, require_observed=True)
+        tap = editor.tap("A", mode=TAP_MODE_OBSERVED, require_observed=True)
         assert tap.release_reason == RELEASE_OBSERVED
         assert tap.cia1_reads_sampling == 1
         assert editor.screen().cols == 40
@@ -103,6 +105,7 @@ def test_tracker_clients(backend: str) -> None:
 @pytest.mark.docker
 @AVAILABLE
 def test_x128_drive_park_and_image_write_back() -> None:
+    """Verify a C128 format operation survives drive shutdown."""
     BUILD.mkdir(parents=True, exist_ok=True)
     image = BUILD / "x128-1581.d81"
     image.write_bytes(bytes(819200))
