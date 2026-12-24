@@ -136,8 +136,12 @@ container, so nothing it writes there reaches the host.
 An exec checkpoint at the address the PC was set to before resuming is not
 hit by the instruction resumed at: VICE checks checkpoints from the next
 instruction on.
-`close()` quits the emulator, which writes the images back, then stops the
-container.
+`close()` quits the emulator and stops the container. VICE writes back disk
+image changes, but pending writes in emulated drive RAM require the drive
+firmware to run first. For a 1581, read a different track or issue a track
+cache dump and check drive status before closing. The
+[C128 integration test](tests/integration/test_docker_vice.py) uses a read
+of track 1 after formatting the directory on track 40.
 
 ## Testing
 

@@ -116,6 +116,10 @@ def test_x128_drive_park_and_image_write_back() -> None:
         assert v.run_until(space, 0x0600, 0.5) is False
         v.mon.exit()
         time.sleep(3)
-        v.mon.keyboard_feed('OPEN1,8,15,"N0:VICEDRIVER,VD":CLOSE1:PRINT617*2+DS\r')
+        # Reading track 1 commits the 1581 firmware's cached directory track.
+        v.mon.keyboard_feed(
+            'OPEN1,8,15,"N0:VICEDRIVER,VD":E=DS\r'
+            'OPEN2,8,2,"#":PRINT#1,"U1:2 0 1 0":E=E+DS:CLOSE2:CLOSE1:PRINT617*2+E\r'
+        )
         assert _wait_for_screen(v, DONE, 120)
     assert b"VICEDRIVER" in image.read_bytes()

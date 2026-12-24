@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.11.1]
+
+### Fixed
+
+- Synchronize the C128 write-back check with the 1581 track cache on VICE 3.11 and document when guest writes reach the image.
+
 ## [0.11.0]
 
 ### Added
