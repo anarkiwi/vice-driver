@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from vice_driver import native_monitor
-from vice_driver.binmon import TAP_MODE_OBSERVED
 
 
 @pytest.mark.parametrize("editor", ["DEFMON", "SIDWIZARD"])
@@ -26,9 +25,10 @@ def test_editor(editor: str) -> None:
         monitor.exit()
         if editor == "DEFMON":
             tracker = pytest.importorskip("defmon_driver.defmon").Defmon(monitor)
-            tracker.wait_for_screen_text("VOC0")
-            outcome = tracker.tap("RUNSTOP", mode=TAP_MODE_OBSERVED, require_observed=True)
-            assert outcome.cia1_reads_sampling > 0
+            tracker.wait_for_defmon_loaded()
+            assert tracker.current_mode() == tracker.MODE_SEQED
+            tracker.toggle_seqed_seqlist()
+            assert tracker.current_mode() == tracker.MODE_SEQLIST
         else:
             address = (
                 pytest.importorskip("sidwizard_driver.sidwizard").Sidwizard(monitor).wait_for_idle()
