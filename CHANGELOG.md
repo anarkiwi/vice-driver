@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.13.0]
+
+- Add predicate and change waits with optional CPU or drive execution checkpoints and a stepping callback for paused machines.
+- Support checkpoint and memory space selection in Expect. Default verification and action coverage no longer delay between observations. Explicit sampling intervals remain available.
+- Allow coverage measurement through an observable completion predicate.
+
 ## [0.12.0]
 
 ### Added

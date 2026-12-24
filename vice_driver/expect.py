@@ -19,6 +19,7 @@ from typing import Callable, Union
 
 from .binmon import BinMon
 from .clock import clock_of
+from .state import StateTimeout, wait_for_state
 
 # Either an exact u8 to match, or a callable taking the observed byte
 # and returning True iff the desired state has been reached.
@@ -38,7 +39,9 @@ class Expect:
     addr: int
     want: ExpectPredicate
     timeout: float = 0.5
-    poll_interval: float = 0.05
+    poll_interval: float = 0.0
+    checkpoint: int | None = None
+    memspace: int = 0
 
 
 def _matches(want: ExpectPredicate, observed: int) -> bool:
@@ -55,14 +58,32 @@ def verify(bm: BinMon, expect: Expect) -> tuple[bool, int]:
     value observed on the final read, so callers can surface it in
     error messages without an extra ``mem_get``. ``bm.clock`` times the wait.
     """
-    clock = clock_of(bm)
-    deadline = clock.monotonic() + expect.timeout
-    observed = bm.mem_get(expect.addr, expect.addr)[0]
-    if _matches(expect.want, observed):
+
+    def read() -> int:
+        if expect.memspace:
+            return bm.mem_get(expect.addr, expect.addr, memspace=expect.memspace)[0]
+        return bm.mem_get(expect.addr, expect.addr)[0]
+
+    if expect.poll_interval > 0 and expect.checkpoint is None:
+        clock = clock_of(bm)
+        deadline = clock.monotonic() + expect.timeout
+        observed = read()
+        while not _matches(expect.want, observed):
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                return False, observed
+            clock.sleep(min(remaining, expect.poll_interval))
+            observed = read()
         return True, observed
-    while clock.monotonic() < deadline:
-        clock.sleep(expect.poll_interval)
-        observed = bm.mem_get(expect.addr, expect.addr)[0]
-        if _matches(expect.want, observed):
-            return True, observed
-    return False, observed
+
+    try:
+        return True, wait_for_state(
+            bm,
+            read,
+            lambda value: _matches(expect.want, value),
+            timeout=expect.timeout,
+            checkpoint=expect.checkpoint,
+            memspace=expect.memspace,
+        )
+    except StateTimeout as error:
+        return False, error.last if isinstance(error.last, int) else read()

@@ -145,9 +145,37 @@ cache dump and check drive status before closing. The
 [C128 integration test](tests/integration/test_docker_vice.py) uses a read
 of track 1 after formatting the directory on track 40.
 
+## Waiting for state
+
+Use a predicate over RAM, registers or a compound observation. Supply the
+instruction address at which the state is valid to take a halted snapshot
+on every visit, including the first. The monitor remains stopped on return.
+
+```python
+from vice_driver import wait_for_change, wait_for_state
+
+jobs = wait_for_state(
+    monitor,
+    lambda: monitor.mem_get(0, 5, memspace=1),
+    lambda slots: all(job < 128 for job in slots),
+    checkpoint=directory_return_pc,
+)
+previous = monitor.mem_get(cursor, cursor)
+monitor.keymatrix_tap(chord)
+current = wait_for_change(monitor, lambda: monitor.mem_get(cursor, cursor), previous)
+```
+
+Without a checkpoint, reads begin immediately. For a paused backend pass
+`advance=monitor.exit` or a step callback to advance between reads.
+`StateTimeout.last` holds the last observation, or `None` if no checkpoint
+was reached. The deadline bounds retries. Give blocking callbacks their
+own I/O limits. Use `coverage.measure(action, name, until=predicate)` to
+include work through an observable completion condition.
+
 ## Clock
 
-`verify()` and `Coverage.measure()` wait on the monitor's `clock`, any object
+Explicit polling intervals in `verify()` and timed sampling windows in
+`Coverage.measure()` use the monitor's `clock`, any object
 with `monotonic()` and `sleep(seconds)`. Set one when waiting has to run an
 emulated machine:
 

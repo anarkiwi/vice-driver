@@ -11,12 +11,12 @@ import os
 import shutil
 import struct
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
-from vice_driver.binmon import MEMSPACE_MAIN, RELEASE_OBSERVED, TAP_MODE_OBSERVED
+from vice_driver import wait_for_state
+from vice_driver.binmon import CHECK_STORE, MEMSPACE_MAIN, RELEASE_OBSERVED, TAP_MODE_OBSERVED
 from vice_driver.history import accesses
 from vice_driver.vice import Vice, memspace
 from vice_driver.vice_docker import ViceContainer
@@ -40,20 +40,7 @@ BACKENDS = pytest.mark.parametrize(
 )
 
 # lda $c100 / sta $c101 / inc $c100 / jmp $c000
-# the screen codes of " 1234", printed once DS reports the N command done with no error
-DONE = bytes([0x20, 0x31, 0x32, 0x33, 0x34])
 LOOP = bytes([0xAD, 0x00, 0xC1, 0x8D, 0x01, 0xC1, 0xEE, 0x00, 0xC1, 0x4C, 0x00, 0xC0])
-
-
-def _wait_for_screen(v: Vice, text: bytes, timeout: float) -> bool:
-    """Let the emulator run until text is on the 40-column screen at $0400."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        v.mon.exit()
-        time.sleep(0.5)
-        if text in v.mon.mem_get(0x0400, 0x07E7):
-            return True
-    return False
 
 
 @BACKENDS
@@ -76,6 +63,16 @@ def test_main_cpu_run_until_history_and_accesses(backend: str) -> None:
         assert value[-2:].tolist() == [0x41, 0x41]
         assert v.mon.mem_get(0xC100, 0xC101) == b"\x42\x41"
         assert v.clock(MEMSPACE_MAIN) == int(h["clock"][-1])
+        assert (
+            wait_for_state(
+                v.mon,
+                lambda: v.mon.mem_get(0xC100, 0xC101),
+                lambda pair: pair[1] == 0x43,
+                checkpoint=0xC009,
+            )
+            == b"DC"
+        )
+        assert v.registers(MEMSPACE_MAIN)["PC"] == 0xC009
 
 
 @BACKENDS
@@ -114,12 +111,15 @@ def test_x128_drive_park_and_image_write_back() -> None:
         irq = struct.unpack("<H", v.mon.mem_get(0xFFFE, 0xFFFF, memspace=space))[0]
         assert v.run_until(space, irq, 60)
         assert v.run_until(space, 0x0600, 0.5) is False
-        v.mon.exit()
-        time.sleep(3)
+        assert v.run_until(
+            MEMSPACE_MAIN, 0xC25E, 60
+        )  # Editor waits on the keyboard and function key queues
+        done = v.mon.checkpoint_set(0x0B00, op=CHECK_STORE, stop_when_hit=True)
         # Reading track 1 commits the 1581 firmware's cached directory track.
         v.mon.keyboard_feed(
             'OPEN1,8,15,"N0:VICEDRIVER,VD":E=DS\r'
-            'OPEN2,8,2,"#":PRINT#1,"U1:2 0 1 0":E=E+DS:CLOSE2:CLOSE1:PRINT617*2+E\r'
+            'OPEN2,8,2,"#":PRINT#1,"U1:2 0 1 0":E=E+DS:CLOSE2:CLOSE1:POKE2816,E\r'
         )
-        assert _wait_for_screen(v, DONE, 120)
+        v.mon.wait_for_checkpoint(done.checknum, timeout=120)
+        assert v.mon.mem_get(0x0B00, 0x0B00) == b"\x00"
     assert b"VICEDRIVER" in image.read_bytes()
