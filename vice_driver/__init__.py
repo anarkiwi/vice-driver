@@ -41,6 +41,7 @@ from .expect import Expect, ExpectPredicate, verify
 from .keys import KEY, canonical_name, chord_to_keys, lookup, text_to_chords
 from .native import native_monitor
 from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii
+from .state import StateTimeout, wait_for_change, wait_for_state
 from .vice import Vice, memspace
 from .vice_docker import DiskMount, ViceContainer, ViceContainerError
 
@@ -72,7 +73,10 @@ __all__ = [
     "screencode_to_ascii",
     "text_to_chords",
     "verify",
+    "StateTimeout",
+    "wait_for_state",
+    "wait_for_change",
     "write_png",
 ]
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"

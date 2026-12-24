@@ -452,3 +452,21 @@ def test_measure_uses_cpuhistory_when_available() -> None:
     # The two history PCs from immediate+after drains; PCs are register id 3.
     assert {0xABCD, 0x1234}.issubset(ac.cpuhistory_pcs)
     assert ac.cycles_elapsed >= 0
+
+
+def test_measure_through_state_change():
+    """Attribute work completed after the initial action to its caller."""
+    bm = FakeBinMon()
+    cov = Coverage(bm, start=0x1000, end=0x10FF, granularity="page")
+    cov.install()
+    samples = iter([False, True])
+
+    def complete():
+        if next(samples):
+            bm.set_hits({next(iter(bm.checkpoints)): 1})
+            return True
+        return False
+
+    assert cov.measure(lambda: None, "work", until=complete).total_hits == 1
+    with pytest.raises(ValueError):
+        cov.measure(lambda: None, "work", settle=1, until=complete)

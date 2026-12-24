@@ -35,6 +35,7 @@ from .binmon import (
     BinMon,
 )
 from .clock import clock_of
+from .state import wait_for_state
 
 Granularity = Literal["byte", "page"]
 
@@ -66,6 +67,7 @@ class ActionCoverage:
 
     @property
     def pages_touched(self) -> frozenset[int]:
+        """Pages with a recorded hit."""
         return frozenset(self.page_hits)
 
 
@@ -76,14 +78,14 @@ class Coverage:
 
         with Coverage(bm) as cov:               # byte-granular by default
             for name, fn in d.all_documented_actions():
-                ac = cov.measure(fn, name, settle=0.2)
+                ac = cov.measure(fn, name)
                 ...
 
     Construction is cheap; ``install()`` (called by ``__enter__``) does
     the bulk work under ``bm.halted()``, one round trip per checkpoint.
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         bm: BinMon,
         start: int = 0x1000,
@@ -114,6 +116,7 @@ class Coverage:
 
     @property
     def checkpoint_count(self) -> int:
+        """Number of installed checkpoints."""
         return len(self._key_to_checknum)
 
     @property
@@ -125,6 +128,7 @@ class Coverage:
 
     @property
     def page_ids(self) -> tuple[int, ...]:
+        """Pages monitored by the installed coverage range."""
         if self.granularity == "page":
             return tuple(sorted(self._key_to_checknum))
         # In byte mode, derive page set from address keys.
@@ -134,6 +138,7 @@ class Coverage:
     # ---- lifecycle ----------------------------------------------------
 
     def install(self) -> None:
+        """Install coverage checkpoints on the selected CPU."""
         if self._key_to_checknum:
             raise RuntimeError("coverage already installed")
         if self.granularity == "byte":
@@ -187,15 +192,9 @@ class Coverage:
     def remove(self, *, drop_only: bool = False) -> None:
         """Delete every checkpoint we installed. Idempotent.
 
-        Held under ``bm.halted()`` because per-delete VICE-side work
-        is non-trivial: its checkpoint table deletes slower than it inserts.
-
-        ``drop_only=True`` skips the VICE round-trips entirely and only
-        clears the Python-side checknum map. Use this when the VICE
-        process is about to be torn down (the container is about to
-        exit) — the checkpoints die with VICE, and the 45K serial
-        deletes under byte-granular coverage otherwise wedge for 30+
-        min behind the warp-playback event backlog."""
+        Use drop_only when shutting down the emulator to discard the local
+        checkpoint map without sending individual delete commands.
+        """
         if not self._key_to_checknum:
             return
         if drop_only:
@@ -205,7 +204,7 @@ class Coverage:
             for checknum in list(self._key_to_checknum.values()):
                 try:
                     self.bm.checkpoint_delete(checknum)
-                except Exception:  # noqa: BLE001
+                except (RuntimeError, OSError):
                     pass
         self._key_to_checknum.clear()
 
@@ -266,19 +265,19 @@ class Coverage:
 
     # ---- measure -------------------------------------------------------
 
-    def measure(
+    def measure(  # pylint: disable=too-many-locals
         self,
         action: Callable[[], Any],
         name: str,
-        settle: float = 0.2,
+        settle: float = 0.0,
+        *,
+        until: Callable[[], bool] | None = None,
+        timeout: float = 5.0,
     ) -> ActionCoverage:
-        """Snapshot before, run action, drain cpuhistory, settle, drain again.
+        """Measure the action through the first state satisfying until.
 
-        ``settle``: seconds of ``bm.clock`` to wait after ``action()`` returns
-        before the after-snapshot. Some actions queue work into the
-        next IRQ frame, which the default covers under warp.
-        Pass a larger value (e.g. 0.6) for transitions that need an
-        IRQ frame to settle.
+        Synchronous actions need no predicate. A positive explicit settle
+        selects a timed observation window on the monitor clock.
 
         Byte mode: ``executed_pcs`` is the authoritative PC set; the two
         cpuhistory drains are kept for register-state inspection but do
@@ -289,13 +288,17 @@ class Coverage:
         """
         if not self._key_to_checknum:
             raise RuntimeError("coverage not installed; call install() first")
+        if until is not None and settle:
+            raise ValueError("choose either until or settle")
         before = self.snapshot_hits()
         before_hist = self.bm.cpuhistory_get(count=1, memspace=self.memspace)
         cycle_before = before_hist[0].cycle if before_hist else 0
 
         action()
         immediate_hist = self.bm.cpuhistory_get(count=self.history_count, memspace=self.memspace)
-        if settle > 0:
+        if until is not None:
+            wait_for_state(self.bm, until, bool, timeout=timeout)
+        elif settle > 0:
             clock_of(self.bm).sleep(settle)
 
         after_hist = self.bm.cpuhistory_get(count=self.history_count, memspace=self.memspace)
