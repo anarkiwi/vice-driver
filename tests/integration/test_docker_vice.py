@@ -15,9 +15,26 @@ from pathlib import Path
 
 import pytest
 
-from vice_driver import wait_for_state
-from vice_driver.binmon import CHECK_STORE, MEMSPACE_MAIN, RELEASE_OBSERVED, TAP_MODE_OBSERVED
+from vice_driver import (
+    C64_PAL_HZ,
+    BinmonTimeout,
+    Expect,
+    MonitorClock,
+    StateTimeout,
+    verify,
+    wait_for_byte_change,
+    wait_for_state,
+)
+from vice_driver.binmon import (
+    CHECK_STORE,
+    LONGEST_INSTRUCTION,
+    MEMSPACE_MAIN,
+    RELEASE_OBSERVED,
+    TAP_MODE_OBSERVED,
+    BinmonError,
+)
 from vice_driver.history import accesses
+from vice_driver.state import BYTE_CONDITIONS
 from vice_driver.vice import Vice, memspace
 from vice_driver.vice_docker import ViceContainer
 
@@ -74,6 +91,140 @@ def test_main_cpu_run_until_history_and_accesses(backend: str) -> None:
             == b"DC"
         )
         assert v.registers(MEMSPACE_MAIN)["PC"] == 0xC009
+
+
+# sei / lda $c100 / sta $c101 / inc $c100 / jmp $c001
+COUNTER = bytes([0x78]) + LOOP[:-2] + bytes([0x01, 0xC0])
+COUNTER_TOP, COUNTER_STORED = 0xC001, 0xC007
+
+
+def _counter(backend: str) -> Vice:
+    """A stopped machine about to run COUNTER's loop with the screen blanked, so
+    every instruction takes its own cycles: no interrupt, no video DMA."""
+    if backend == "native":
+        pytest.importorskip("vagrant_moses")
+    v = Vice(backend=backend, timeout=60, **({"image": IMAGE} if backend == "vice" else {}))
+    try:
+        v.mon.mem_set(0xD011, b"\x0b", bank="io")
+        v.mon.mem_set(0xC000, COUNTER)
+        v.mon.mem_set(0xC100, bytes(2))
+        v.set_registers(MEMSPACE_MAIN, pc=0xC000)
+        v.mon.run_until_pc(COUNTER_TOP)
+    except BaseException:
+        v.close()
+        raise
+    return v
+
+
+def _stopped(v: Vice) -> bool:
+    """Whether no instruction runs between two commands."""
+    return v.mon.cpuhistory_get(2) == v.mon.cpuhistory_get(2)
+
+
+@BACKENDS
+def test_run_cycles_stops_at_the_first_instruction_past_the_target(backend: str) -> None:
+    with _counter(backend) as v:
+        mon = v.mon
+        for count in (1, LONGEST_INSTRUCTION, 5000, 3 * 0xFFFF * LONGEST_INSTRUCTION):
+            start = mon.cycle()
+            mon.run_cycles(count)
+            before, last = mon.cpuhistory_get(2)
+            assert before.cycle < start + count <= last.cycle == mon.cycle()
+        mon.run_cycles(0)
+        assert mon.cycle() == last.cycle
+        clock = MonitorClock(mon, C64_PAL_HZ)
+        begun = clock.monotonic()
+        clock.sleep(0.02)
+        assert 0.02 <= clock.monotonic() - begun < 0.02 + 2 * LONGEST_INSTRUCTION / C64_PAL_HZ
+
+
+@BACKENDS
+def test_state_waits_are_timed_on_the_monitor_clock(backend: str) -> None:
+    with _counter(backend) as v:
+        mon = v.mon
+        mon.clock = clock = MonitorClock(mon, C64_PAL_HZ)
+        begun = clock.monotonic()
+        with pytest.raises(StateTimeout):
+            wait_for_state(
+                mon, mon.cycle, lambda _: False, timeout=0.05, advance=lambda: clock.sleep(0.01)
+            )
+        assert 0.05 <= clock.monotonic() - begun < 0.07
+        ready = begun + 0.1
+        assert (
+            wait_for_state(
+                mon, clock.monotonic, lambda now: now >= ready, advance=lambda: clock.sleep(0.01)
+            )
+            >= ready
+        )
+
+
+@BACKENDS
+def test_verify_stops_at_the_store_of_the_wanted_value(backend: str) -> None:
+    with _counter(backend) as v:
+        mon = v.mon
+        assert verify(mon, Expect(0xC101, 0x50)) == (True, 0x50)
+        assert v.registers(MEMSPACE_MAIN)["PC"] == COUNTER_STORED
+        assert mon.mem_get(0xC100, 0xC101) == b"\x50\x50"
+        assert verify(mon, Expect(0xC101, 0x50)) == (True, 0x50)
+        assert v.registers(MEMSPACE_MAIN)["PC"] == COUNTER_STORED
+        assert verify(mon, Expect(0xC101, lambda value: value & 0x0F == 0x03)) == (True, 0x53)
+        assert mon.mem_get(0xC100, 0xC100) == b"\x53"
+        assert wait_for_byte_change(mon, 0xC101, 0x53) == 0x54
+        mon.mem_set(0xC200, b"\0")
+        assert verify(mon, Expect(0xC200, 1, timeout=0.3)) == (False, 0)
+        assert _stopped(v)
+        assert not [cp for cp in mon.checkpoint_list() if cp.enabled]
+        mon.auto_resume = True
+        assert verify(mon, Expect(0xC101, 0x60)) == (True, 0x60)
+        assert not _stopped(v)
+
+
+@BACKENDS
+def test_a_store_condition_sees_the_stored_byte(backend: str) -> None:
+    """Each backend takes its own spelling of a memory byte and rejects the other's."""
+    with _counter(backend) as v:
+        mon = v.mon
+        accepted, rejected = (
+            form.format(addr=0xC101, value=0x70)
+            for form in (BYTE_CONDITIONS if backend == "vice" else BYTE_CONDITIONS[::-1])
+        )
+        with pytest.raises(BinmonError):
+            mon.stop_checkpoint(0xC101, op=CHECK_STORE, condition=rejected)
+        cp = mon.stop_checkpoint(0xC101, op=CHECK_STORE, condition=accepted)
+        assert [other.checknum for other in mon.checkpoint_list()] == [
+            mon.stop_checkpoint(COUNTER_TOP).checknum,
+            cp.checknum,
+        ]
+        with mon.enabled(cp):
+            assert mon.wait_for_checkpoints([cp.checknum]) == {cp.checknum}
+        assert mon.mem_get(0xC100, 0xC101) == b"\x70\x70"
+        assert mon.checkpoint_get(cp.checknum).hit_count == 1
+
+
+@BACKENDS
+def test_a_wait_that_times_out_leaves_the_cpu_stopped(backend: str) -> None:
+    with _counter(backend) as v:
+        mon = v.mon
+        never = mon.stop_checkpoint(0xC200)
+        with mon.enabled(never):
+            with pytest.raises(BinmonTimeout):
+                mon.wait_for_checkpoints([never.checknum], timeout=0.3)
+            assert _stopped(v)
+            with pytest.raises(BinmonTimeout):
+                mon.wait_for_checkpoint(never.checknum, timeout=0.3)
+            assert _stopped(v)
+        with pytest.raises(BinmonTimeout):
+            mon.run_until_pc(0xC200, timeout=0.3)
+        assert _stopped(v)
+        v.set_registers(MEMSPACE_MAIN, x=0)
+        with pytest.raises(BinmonTimeout):
+            mon.run_until_pc(COUNTER_TOP, timeout=0.3, condition="X == $01")
+        assert _stopped(v)
+        assert mon.run_until(0xC200, timeout=0.3) is False
+        assert _stopped(v)
+        mon.run_until_pc(COUNTER_STORED, condition="A == $7f")
+        assert mon.mem_get(0xC101, 0xC101) == b"\x7f"
+        assert v.registers(MEMSPACE_MAIN)["PC"] == COUNTER_STORED
 
 
 @BACKENDS

@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from vice_driver import vice, vice_docker
-from vice_driver.binmon import OPCODE, BinmonError, CpuHistoryRecord
+from vice_driver.binmon import BinmonError
 from vice_driver.vice import DRIVE_HZ, DRIVE_TYPE, Vice, memspace
 from vice_driver.vice_docker import ViceContainerError
 
@@ -33,25 +33,22 @@ class FakeBinMon:
         self.connected = True
         self.calls.append(("connect", kwargs))
 
-    def call_keep_halted(self, opcode: int, **_: Any) -> None:
-        self.calls.append(("halted", opcode))
-
-    def registers_available(self, space: int) -> dict[str, int]:
+    def register_names(self, space: int) -> dict[str, int]:
         self.calls.append(("names", space))
         return dict(NAMES)
 
-    def registers_get(self, space: int) -> dict[int, int]:
-        return {3: 0x0500, 0: 7, 5: 0x24, 99: 1} if space else {}
+    def registers(self, space: int) -> dict[str, int]:
+        return {"PC": 0x0500 + space}
 
-    def registers_set(self, regs: dict[int, int], space: int) -> None:
-        self.calls.append(("set", (regs, space)))
+    def set_registers(self, space: int, **values: int) -> None:
+        self.calls.append(("set", (space, values)))
+
+    def cycle(self, space: int) -> int:
+        return 1234 * space
 
     def cpuhistory_raw(self, count: int, space: int) -> bytes:
         self.calls.append(("history", (count, space)))
         return _program_body()
-
-    def cpuhistory_get(self, _count: int, space: int) -> list[CpuHistoryRecord]:
-        return [CpuHistoryRecord(cycle=1234, op=0, p1=0, p2=0, registers={})] if space else []
 
     def run_until(self, addr: int, space: int, timeout: float) -> bool:
         self.calls.append(("run_until", (addr, space, timeout)))
@@ -93,17 +90,16 @@ def test_vice_starts_a_bench_container_and_stops_the_cpu(fakes: FakeDocker, tmp_
     assert isinstance(mon, FakeBinMon)
     assert (mon.host, mon.port, mon.auto_resume) == ("127.0.0.1", 40001, False)
     assert v.port == 40001
-    assert ("halted", OPCODE.PING) in mon.calls
+    assert mon.calls == [("connect", {"timeout": 60.0, "attempts": 240, "retry_delay": 0.25})]
 
 
-def test_vice_registers_by_name_and_cached_names(fakes: FakeDocker) -> None:
+def test_vice_registers_by_name_go_to_the_monitor(fakes: FakeDocker) -> None:
     v = Vice(runner=fakes)
     mon = v.mon
     assert isinstance(mon, FakeBinMon)
-    assert v.registers(1) == {"PC": 0x0500, "A": 7, "FL": 0x24}
+    assert v.registers(1) == {"PC": 0x0501} and v.names(2) == NAMES
     v.set_registers(1, pc=0x0600, fl=0x04)
-    assert ("set", ({3: 0x0600, 5: 0x04}, 1)) in mon.calls
-    assert [c for c in mon.calls if c[0] == "names"] == [("names", 1)]
+    assert mon.calls[-2:] == [("names", 2), ("set", (1, {"pc": 0x0600, "fl": 0x04}))]
 
 
 def test_vice_history_clock_and_run_until(fakes: FakeDocker) -> None:

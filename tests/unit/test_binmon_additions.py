@@ -1,5 +1,5 @@
 """Unit tests for BinMon's registers_available, keyboard_feed, vice_info, quit,
-cpuhistory_raw, the stock-VICE checkpoint body and the memspace-aware run_until."""
+cpuhistory_raw, the stock-VICE checkpoint body and checkpoint waits on the wire."""
 
 from __future__ import annotations
 
@@ -115,76 +115,6 @@ def test_cpuhistory_raw_returns_body_and_checks_count() -> None:
         bm.cpuhistory_raw(0x10000)
 
 
-def test_run_until_stops_on_its_drive_checkpoint() -> None:
-    bm, s = _make_bm()
-    s.recv_queue.extend(_resp_bytes(1, OPCODE.CHECKPOINT_SET, _info(9, False)))
-    s.recv_queue.extend(_resp_bytes(2, OPCODE.EXIT))
-    s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, OPCODE.RESUMED))
-    s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, 0x11, _info(9, True)))
-    s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, OPCODE.STOPPED, b"\x00\x05"))
-    s.recv_queue.extend(_resp_bytes(3, OPCODE.CHECKPOINT_DELETE))
-    assert bm.run_until(0x0500, MEMSPACE_DRIVE8, timeout=1.0) is True
-    reqs = _requests(bytes(s.sent))
-    assert [op for op, _ in reqs] == [OPCODE.CHECKPOINT_SET, OPCODE.EXIT, OPCODE.CHECKPOINT_DELETE]
-    start, end, stop, enabled, op, temporary, space = struct.unpack("<HHBBBBB", reqs[0][1])
-    assert (start, end, stop, enabled, op, temporary, space) == (
-        0x0500,
-        0x0500,
-        1,
-        1,
-        CHECK_EXEC,
-        0,
-        MEMSPACE_DRIVE8,
-    )
-    assert reqs[2][1] == struct.pack("<I", 9)
-
-
-@pytest.mark.parametrize("stop", [OPCODE.STOPPED, OPCODE.JAM])
-def test_run_until_is_false_on_another_stop(stop: int) -> None:
-    bm, s = _make_bm()
-    s.recv_queue.extend(_resp_bytes(1, OPCODE.CHECKPOINT_SET, _info(9, False)))
-    s.recv_queue.extend(_resp_bytes(2, OPCODE.EXIT))
-    s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, 0x11, _info(4, True)))
-    s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, stop, b"\x00\x05"))
-    s.recv_queue.extend(_resp_bytes(3, OPCODE.CHECKPOINT_DELETE))
-    assert bm.run_until(0x0500, MEMSPACE_DRIVE8, timeout=1.0) is False
-    assert [op for op, _ in _requests(bytes(s.sent))][-1] == OPCODE.CHECKPOINT_DELETE
-
-
-def test_run_until_timeout_stops_the_emulator() -> None:
-    bm, s = _make_bm()
-    s.recv_queue.extend(_resp_bytes(1, OPCODE.CHECKPOINT_SET, _info(9, False)))
-    s.recv_queue.extend(_resp_bytes(2, OPCODE.EXIT))
-
-    def scripted_after_timeout() -> None:
-        s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, OPCODE.STOPPED, b"\x00\x05"))
-        s.recv_queue.extend(_resp_bytes(3, OPCODE.PING))
-        s.recv_queue.extend(_resp_bytes(4, OPCODE.CHECKPOINT_DELETE))
-
-    real_recv = s.recv
-
-    def recv(n: int) -> bytes:
-        try:
-            return real_recv(n)
-        except TimeoutError:
-            if len(_requests(bytes(s.sent))) == 2:
-                scripted_after_timeout()
-            raise
-
-    s.recv = recv  # type: ignore[method-assign]
-    assert bm.run_until(0x0500, MEMSPACE_DRIVE8, timeout=0.5) is False
-    ops = [op for op, _ in _requests(bytes(s.sent))]
-    assert ops == [OPCODE.CHECKPOINT_SET, OPCODE.EXIT, OPCODE.PING, OPCODE.CHECKPOINT_DELETE]
-
-
-def test_wait_for_checkpoint_times_out_with_binmon_error() -> None:
-    bm, s = _make_bm()
-    s.recv_queue.extend(_resp_bytes(1, OPCODE.EXIT))
-    s.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, OPCODE.STOPPED))
-    with pytest.raises(BinmonError, match="timed out"):
-        bm.wait_for_checkpoint(3, timeout=0.2)
-
-
 def test_wait_for_checkpoint_returns_on_hit_then_stop() -> None:
     bm, s = _make_bm()
     s.recv_queue.extend(_resp_bytes(1, OPCODE.EXIT))
@@ -203,19 +133,6 @@ def test_wait_for_checkpoints_collects_hits_and_restores_timeout():
     assert bm.wait_for_checkpoints([3, 4, 5]) == {3, 5}
     assert _requests(sock.sent) == [(OPCODE.EXIT, b"")]
     assert sock.gettimeout() == 9
-
-
-def test_wait_for_checkpoints_requires_matching_stop():
-    bm, sock = _make_bm()
-    with pytest.raises(ValueError):
-        bm.wait_for_checkpoints([])
-    for stop in (OPCODE.STOPPED, OPCODE.JAM):
-        sock.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, 0x11, _info(9, True)))
-        sock.recv_queue.extend(_resp_bytes(EVENT_REQ_ID, stop))
-        with pytest.raises(BinmonError, match="elsewhere"):
-            bm.wait_for_checkpoints([3])
-    with pytest.raises(BinmonError, match="timed out"):
-        bm.wait_for_checkpoints([3])
 
 
 def test_snapshot_wire_and_restored_pc():

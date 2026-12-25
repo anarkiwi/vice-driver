@@ -29,12 +29,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .binmon import (
-    CHECK_EXEC,
-    MEMSPACE_MAIN,
-    BinMon,
-)
+from .binmon import CHECK_EXEC, MEMSPACE_MAIN
 from .clock import clock_of
+from .monitor import Monitor
 from .state import wait_for_state
 
 Granularity = Literal["byte", "page"]
@@ -87,7 +84,7 @@ class Coverage:
 
     def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
-        bm: BinMon,
+        bm: Monitor,
         start: int = 0x1000,
         end: int = 0xBFFF,
         granularity: Granularity = "byte",

@@ -17,9 +17,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Union
 
-from .binmon import BinMon
 from .clock import clock_of
-from .state import StateTimeout, wait_for_state
+from .monitor import Monitor
+from .state import StateTimeout, wait_for_state, wait_for_store
 
 # Either an exact u8 to match, or a callable taking the observed byte
 # and returning True iff the desired state has been reached.
@@ -28,12 +28,11 @@ ExpectPredicate = Union[int, Callable[[int], bool]]
 
 @dataclass(frozen=True)
 class Expect:
-    """Post-action state assertion.
+    """Post-action state assertion: the byte at ``addr`` equals or satisfies ``want``.
 
-    Polls the byte at ``addr`` until ``want`` is satisfied or ``timeout``
-    expires. ``want`` is either an int (exact match) or a one-arg
-    callable taking the observed byte (e.g. ``lambda v: v != prior`` for
-    "advanced off the previous value").
+    ``poll_interval`` samples it at that interval and ``checkpoint`` each time
+    that address executes. With neither, a
+    :class:`~vice_driver.monitor.Monitor` waits on the CPU's stores to it.
     """
 
     addr: int
@@ -50,13 +49,11 @@ def _matches(want: ExpectPredicate, observed: int) -> bool:
     return observed == want
 
 
-def verify(bm: BinMon, expect: Expect) -> tuple[bool, int]:
-    """Poll ``expect.addr`` until ``expect.want`` matches or
-    ``expect.timeout`` elapses.
+def verify(bm: Monitor, expect: Expect) -> tuple[bool, int]:
+    """Wait until ``expect.want`` matches the byte at ``expect.addr``.
 
-    Returns ``(ok, last_byte_seen)`` — the second element is the byte
-    value observed on the final read, so callers can surface it in
-    error messages without an extra ``mem_get``. ``bm.clock`` times the wait.
+    Returns ``(ok, last byte seen)``, ``ok`` False once ``expect.timeout``
+    seconds of ``bm.clock`` have passed.
     """
 
     def read() -> int:
@@ -77,6 +74,10 @@ def verify(bm: BinMon, expect: Expect) -> tuple[bool, int]:
         return True, observed
 
     try:
+        if expect.checkpoint is None and isinstance(bm, Monitor):
+            return True, wait_for_store(
+                bm, expect.addr, expect.want, timeout=expect.timeout, memspace=expect.memspace
+            )
         return True, wait_for_state(
             bm,
             read,

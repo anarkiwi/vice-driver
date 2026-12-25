@@ -6,6 +6,37 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.14.0]
+
+### Added
+
+- `BinMon.stop_checkpoint()` and `BinMon.enabled()`: cached, disabled stop checkpoints for any range, operation, memspace and condition, armed for a block.
+- `BinMon.cycle()`, `BinMon.run_cycles()` and `MonitorClock`: emulated time on a real emulator. `C64_PAL_HZ` and `C64_NTSC_HZ`.
+- `wait_for_store()` and `wait_for_byte_change()`: wait for a byte at a CHECK_STORE checkpoint, conditional on the value where the monitor supports it.
+- `BinMon.tap()`, `pressed()` and `type_text()`, and `wait_for_screen()`.
+- `BinMon.register_names()`, `registers()` and `set_registers()`. `REGISTER_IDS` is in `vice_driver.binmon`; `vice_driver.history` re-exports it.
+- `Monitor`, the protocol waits, `verify()` and `Coverage` are typed against.
+- `BinmonTimeout`, a `BinmonError` and a `TimeoutError`, and `BinMon.from_socket()`.
+- `StateStalled`, a `StateTimeout`, when a monitor that keeps the CPU stopped is polled with no `advance` and no checkpoint.
+
+### Changed
+
+- `connect()` returns after the monitor answers a PING, bounded in all by `attempts * retry_delay`. The PING stops the CPU; with `auto_resume` it is resumed.
+- `run_until_pc()`, `wait_for_checkpoint()`, `wait_for_checkpoints()` stop the CPU and raise `BinmonTimeout` on timeout, as `run_until()` stops it and returns `False`. A stop at another checkpoint or a JAM raises `BinmonError` at once from all three.
+- Only events after a resume's acknowledgement end a wait, so a stop or hit reported before it is not taken for the wait's own.
+- `advance_instructions()` returns when the step has stopped, and raises on a JAM, a stop checkpoint or a timeout. Its count is 1..65535.
+- `run_until()` keeps its checkpoint, disabled, for the next call.
+- `verify()` without `poll_interval` or `checkpoint` waits on stores to the byte on a `Monitor`. It sees CPU stores only; a stop at another checkpoint during it raises `BinmonError`.
+- State wait deadlines are on the monitor's clock, as polling intervals were.
+- Events read during waits and `checkpoint_list()` reach `on_event`.
+- `with BinMon.from_socket(...)` keeps the given socket; `with BinMon(...)` connects as before.
+
+### Fixed
+
+- A socket timeout inside a frame no longer drops the bytes already read.
+- Timeouts of `call()` and `checkpoint_list()` raise `BinmonTimeout`, not a bare `socket.timeout`.
+- `condition_set()` documents the memory operand each monitor accepts.
+
 ## [0.13.0]
 
 - Add predicate and change waits with optional CPU or drive execution checkpoints and a stepping callback for paused machines.

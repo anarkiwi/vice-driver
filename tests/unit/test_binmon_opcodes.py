@@ -244,7 +244,7 @@ def test_mem_set_packs_data_payload() -> None:
 
 def test_mem_get_full_64k_read_is_not_truncated() -> None:
     """A full 64K read returns all 65536 bytes even though the response
-    u16 length field wraps to 0 (the old code returned b"")."""
+    u16 length field wraps to 0."""
     bm, s = _make_bm()
     payload = bytes((i & 0xFF) for i in range(0x10000))
     body = struct.pack("<H", 0) + payload
@@ -421,7 +421,10 @@ def test_ping_round_trips() -> None:
 def test_advance_instructions_packs_count_and_step_over() -> None:
     bm, s = _make_bm()
     s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.ADVANCE_INSTRUCTIONS))
+    s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=OPCODE.RESUMED))
+    s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=OPCODE.STOPPED))
     bm.advance_instructions(count=5, step_over_subroutines=True)
+    assert not s.recv_queue
     req_body = bytes(s.sent[11:])
     step_over, count = struct.unpack("<BH", req_body)
     assert step_over == 1
@@ -673,75 +676,8 @@ def test_connect_raises_when_all_attempts_fail(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(binmon.socket, "socket", fail_socket)
     bm = BinMon()
-    with pytest.raises(BinmonError, match="could not connect"):
+    with pytest.raises(BinmonError, match="could not connect.*connection refused"):
         bm.connect(timeout=0.01, attempts=2, retry_delay=0.0)
-
-
-# ---- run_until_pc slow path -------------------------------------------------
-
-
-def _checkpoint_event(checknum: int, target: int, hit: bool) -> bytes:
-    return struct.pack(
-        "<I B HH BBBB II BB",
-        checknum,
-        int(hit),
-        target,
-        target,
-        1,
-        1,
-        CHECK_EXEC,
-        1,
-        int(hit),
-        0,
-        0,
-        MEMSPACE_MAIN,
-    )
-
-
-@pytest.mark.parametrize(("hit_checknum", "returns"), [(99, True), (42, False)])
-def test_run_until_pc_waits_for_its_own_checkpoint_hit(hit_checknum: int, returns: bool) -> None:
-    """Only OUR checkpoint may end the wait: a stale hit event from a previous
-    run_until_pc must not satisfy it, which would return with the CPU still running."""
-    bm, s = _make_bm()
-    target = 0xABCD
-    # registers_get reply: PC != target (so fast-path skipped).
-    body = struct.pack("<H", 1) + struct.pack("<BBH", 3, REG_PC, 0x0000)
-    s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.REGISTERS_GET, body=body))
-    s.recv_queue.extend(
-        _resp_bytes(
-            req_id=2, opcode=OPCODE.CHECKPOINT_SET, body=_checkpoint_event(99, target, False)
-        )
-    )
-    # TOGGLE(enable) ack: the checkpoint is cached and armed while the CPU is halted.
-    s.recv_queue.extend(_resp_bytes(req_id=3, opcode=OPCODE.CHECKPOINT_TOGGLE))
-    s.recv_queue.extend(_resp_bytes(req_id=4, opcode=OPCODE.EXIT))
-    s.recv_queue.extend(
-        _resp_bytes(
-            req_id=0xFFFFFFFF, opcode=0x11, body=_checkpoint_event(hit_checknum, target, True)
-        )
-    )
-    s.recv_queue.extend(_resp_bytes(req_id=0xFFFFFFFF, opcode=OPCODE.STOPPED))
-    # TOGGLE(disable) ack.
-    s.recv_queue.extend(_resp_bytes(req_id=5, opcode=OPCODE.CHECKPOINT_TOGGLE))
-    if returns:
-        bm.run_until_pc(target, timeout=1.0)
-    else:
-        with pytest.raises((BinmonError, socket.timeout)):
-            bm.run_until_pc(target, timeout=0.2)
-
-
-def test_run_until_pc_fast_path_only_reads_registers() -> None:
-    bm, s = _make_bm()
-    target = 0x1234
-    # registers_get reply has PC=target, so fast-path returns immediately.
-    body = struct.pack("<H", 1) + struct.pack("<BBH", 3, REG_PC, target)
-    s.recv_queue.extend(_resp_bytes(req_id=1, opcode=OPCODE.REGISTERS_GET, body=body))
-    bm.run_until_pc(target)
-    # Only one opcode was sent (REGISTERS_GET).
-    _, _, _, _, opcode = _parse_header(bytes(s.sent[:11]))
-    assert opcode == OPCODE.REGISTERS_GET
-    # No subsequent header was sent.
-    assert len(s.sent) == 11 + 1  # header + memspace byte
 
 
 # ---- autostart / resources / drive attach ----------------------------------

@@ -22,13 +22,14 @@ a local vagrant-moses C64 over a private socket pair.
 - **`vice_driver.binmon`** — wire-level binary-monitor client. Handles
   framing, request/response matching by id, asynchronous events (STOPPED
   / RESUMED / JAM), checkpoints (CHECK_EXEC / CHECK_LOAD / CHECK_STORE),
-  cpuhistory, mem_get / mem_set, register get/set and names, keyboard
-  feed, VICE info, quit, keymatrix tap + set + get, SCREEN_GET.
+  cpuhistory, mem_get / mem_set, registers by id or name, keyboard
+  feed, VICE info, quit, keymatrix tap + set + get, SCREEN_GET, and
+  [runs to a checkpoint or for a cycle count](#running-to-a-stop).
 - **`vice_driver.keys`** — symbolic C64 key-matrix names (case-insensitive
   with aliases) + ASCII → chord conversion for typing text into programs
   that read the matrix directly.
 - **`vice_driver.screen`** — SCREEN_GET response parser + screencode →
-  PETSCII → ASCII rendering with `find_text()`.
+  PETSCII → ASCII rendering with `find_text()`, and `wait_for_screen()`.
 - **`vice_driver.display`** — DISPLAY_GET / PALETTE_GET parser + true-colour
   framebuffer extraction (`DisplaySnapshot.to_rgb()` / `.save_png()`) with a
   stdlib-only PNG writer. Grabs VICE's own rendered display (border, sprites,
@@ -47,10 +48,15 @@ a local vagrant-moses C64 over a private socket pair.
 - **`vice_driver.coverage`** — per-action 6502 code-coverage harness
   built on CHECK_EXEC checkpoints + cpuhistory drains. Byte- or
   page-granularity.
-- **`vice_driver.expect`** — `Expect` dataclass + `verify()` polling
-  helper for "did this byte change to X within T seconds" assertions.
+- **`vice_driver.state`** — [waits](#waiting-for-state) on observed state,
+  at execution checkpoints and at stores to a byte.
+- **`vice_driver.expect`** — `Expect` dataclass + `verify()` for "did this
+  byte become X within T seconds" assertions.
 - **`vice_driver.clock`** — `clock_of(monitor)`: the `clock` those waits
-  use, [settable per monitor](#clock) and by default the wall clock.
+  use, [settable per monitor](#clock) and by default the wall clock;
+  `MonitorClock` is emulated time.
+- **`vice_driver.monitor`** — `Monitor`, the protocol the waits, `verify()`
+  and `Coverage` are typed against. `BinMon` is one.
 
 ## Requirements
 
@@ -97,13 +103,16 @@ container = ViceContainer(
 with container:
     bm = BinMon("127.0.0.1", 6502)
     bm.connect(timeout=10.0, attempts=80, retry_delay=0.25)
-    # Drain the initial halt and resume the CPU.
-    bm.exit()
 
-    # ... drive the program: bm.keymatrix_tap, bm.mem_get/set, bm.screen_get ...
+    # ... drive the program: bm.tap, bm.mem_get/set, wait_for_screen(bm, ...) ...
 
     bm.close()
 ```
+
+`connect()` returns once the monitor has answered a PING, within
+`attempts * retry_delay` seconds, else raises `BinmonError`. A command
+with no response in its `timeout` raises `BinmonTimeout`, a `BinmonError`
+and a `TimeoutError`. `BinMon.from_socket(sock)` drives a connected socket.
 
 ## Drive bench
 
@@ -145,6 +154,60 @@ cache dump and check drive status before closing. The
 [C128 integration test](tests/integration/test_docker_vice.py) uses a read
 of track 1 after formatting the directory on track 40.
 
+## Running to a stop
+
+Every call below resumes the CPU and returns with it stopped, also when it
+fails. `timeout` is in wall-clock seconds.
+
+| call | runs until | on timeout | stopped elsewhere (other checkpoint, JAM) |
+| --- | --- | --- | --- |
+| `run_until(addr, memspace, timeout)` | that CPU executes `addr` | `False` | `False` |
+| `run_until_pc(addr, timeout, condition=None)` | the main CPU executes `addr` (where `condition` holds) | `BinmonTimeout` | `BinmonError` |
+| `wait_for_checkpoints(checknums, timeout)` | one of them hits; returns those hit | `BinmonTimeout` | `BinmonError` |
+| `wait_for_checkpoint(checknum, timeout)` | it hits | `BinmonTimeout` | `BinmonError` |
+| `advance_instructions(count, timeout=)` | `count` instructions are done | `BinmonTimeout` | `BinmonError` |
+| `run_cycles(count, timeout=)` | `cycle()` has advanced by `count` | `BinmonTimeout` | `BinmonError` |
+
+`stop_checkpoint(start, end=None, op=CHECK_EXEC, memspace=0, condition=None)`
+returns a stop-on-hit checkpoint, installed disabled once per connection and
+key; `with bm.enabled(cp, ...):` arms checkpoints for a block. Neither
+resumes the CPU:
+
+```python
+done, failed = bm.stop_checkpoint(0xC100), bm.stop_checkpoint(0xC200)
+with bm.enabled(done, failed):
+    hit = bm.wait_for_checkpoints([done.checknum, failed.checknum], timeout=30)
+```
+
+A condition compares registers and numbers (`A == $7f`). A memory byte is
+`@cpu:($c000)` to VICE and `@($c000)` to vagrant-moses; VICE conditions read
+main-CPU memory only. A watchpoint's condition sees memory after the access.
+
+`cycle(memspace=0)` is the CPU clock at the start of the last executed
+instruction, from CPU history. `run_cycles(count)` steps the main CPU
+`remaining // 8` instructions at a time (8 cycles is the longest 6510
+instruction) until `cycle()` has advanced by `count`, so it stops at the
+first such instruction unless interrupt entry or video DMA lengthens the last
+few steps.
+
+## Keys and screen
+
+```python
+from vice_driver import wait_for_screen
+
+bm.tap(["LSHIFT", "A"])                  # returns the TapResult once released
+bm.type_text("LOAD")
+with bm.pressed("CTRL", (7, 7)):         # names or (row, col)
+    bm.run_cycles(40_000)
+screen = wait_for_screen(bm, lambda screen: screen.contains("READY."), timeout=10)
+```
+
+`tap`, `type_text` and `wait_for_screen` wait as `wait_for_state` does and
+take its `timeout` and `advance`. A tap still held at the timeout is released
+and raises `StateTimeout`. `type_text` taps chord after chord; give it an
+`advance` that runs the program through a scan if it must see keys up
+between repeats.
+
 ## Waiting for state
 
 Use a predicate over RAM, registers or a compound observation. Supply the
@@ -165,36 +228,47 @@ monitor.keymatrix_tap(chord)
 current = wait_for_change(monitor, lambda: monitor.mem_get(cursor, cursor), previous)
 ```
 
-Without a checkpoint, reads begin immediately. For a paused backend pass
-`advance=monitor.exit` or a step callback to advance between reads.
+Without a checkpoint, reads begin immediately. A monitor that keeps the CPU
+stopped (`auto_resume=False`) needs `advance=`, a callback that runs the
+machine between reads, e.g. `lambda: monitor.run_cycles(20_000)`; without
+one the second read raises `StateStalled`, a `StateTimeout`.
 `StateTimeout.last` holds the last observation, or `None` if no checkpoint
-was reached. The deadline bounds retries. Give blocking callbacks their
-own I/O limits. Use `coverage.measure(action, name, until=predicate)` to
-include work through an observable completion condition.
+was reached. The deadline is on the monitor's [clock](#clock) and bounds
+retries. Give blocking callbacks their own I/O limits. Use
+`coverage.measure(action, name, until=predicate)` to include work through
+an observable completion condition.
+
+`wait_for_store(monitor, addr, ready, timeout=, memspace=)` returns the byte
+at `addr` once it equals an int `ready` or satisfies a predicate, and
+`wait_for_byte_change(monitor, addr, previous)` once it differs. The byte is
+read with the CPU stopped; if it is not ready the CPU runs to a CHECK_STORE
+checkpoint on `addr`, conditional on the value where the monitor can say so,
+else re-read at every store. Only CPU stores are seen: sample a device
+register with a checkpoint or `Expect.poll_interval`. Afterwards the CPU
+runs if the monitor auto-resumes and is stopped otherwise.
+
+`verify(monitor, Expect(addr, want))` is `(ok, last byte)`. It waits on stores
+as above for a `Monitor`, samples every `poll_interval` when that is set, and
+reads at each execution of `checkpoint` when that is.
 
 ## Clock
 
-Explicit polling intervals in `verify()` and timed sampling windows in
-`Coverage.measure()` use the monitor's `clock`, any object
-with `monotonic()` and `sleep(seconds)`. Set one when waiting has to run an
-emulated machine:
+State wait deadlines, polling intervals in `verify()` and timed sampling
+windows in `Coverage.measure()` use the monitor's `clock`, any object with
+`monotonic()` and `sleep(seconds)`. `MonitorClock` counts the emulated CPU's
+cycles and sleeps by running it with `run_cycles`:
 
 ```python
-class MachineClock:
-    def __init__(self, machine, hz):
-        self.machine, self.hz = machine, hz
+from vice_driver import C64_PAL_HZ, MonitorClock
 
-    def monotonic(self):
-        return self.machine.cycle / self.hz
-
-    def sleep(self, seconds):
-        self.machine.run(int(seconds * self.hz))
-
-monitor.clock = MachineClock(machine, 985248)  # or BinMon(clock=...)
+monitor.clock = MonitorClock(monitor, C64_PAL_HZ)  # or C64_NTSC_HZ
+monitor.clock.sleep(0.5)                           # half an emulated second
 ```
 
-A monitor without a `clock` uses the wall clock. `BinMon` socket timeouts and
-connection retries always do.
+It needs CPU history and leaves the CPU stopped, so use it with
+`auto_resume=False`. A monitor without a `clock` uses the wall clock.
+`BinMon` socket timeouts and connection retries always do, as do the
+`timeout`s of the [runs to a stop](#running-to-a-stop).
 
 ## Testing
 

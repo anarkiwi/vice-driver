@@ -13,8 +13,22 @@ upper/graphics ROM charset (``charset_kind == 0``) are the common case.
 from __future__ import annotations
 
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator, Protocol
+
+from .state import wait_for_state
+
+if TYPE_CHECKING:
+    from .monitor import Monitor
+
+    class ScreenMonitor(Monitor, Protocol):
+        """A monitor with the SCREEN_GET extension."""
+
+        def screen_get(self) -> bytes:
+            """The raw SCREEN_GET response body."""
+            ...
+
 
 VIC_MODE_TEXT = 0
 VIC_MODE_MC_TEXT = 1
@@ -54,7 +68,7 @@ class ScreenSnapshot:
     payload_len: int
     screen: bytes  # screen-codes, ROWS*COLS
     color: bytes  # low nibble = fg colour, ROWS*COLS
-    charset: bytes  # 2 KiB; either ROM charset or live RAM bitmap area
+    charset: bytes  # CHARSET_BYTES of the ROM charset or the live RAM bitmap area
 
     # ---- convenience -----------------------------------------------------
 
@@ -125,6 +139,26 @@ def parse_screen_response(body: bytes) -> ScreenSnapshot:
         screen=screen,
         color=color,
         charset=charset,
+    )
+
+
+def wait_for_screen(
+    bm: ScreenMonitor,
+    ready: Callable[[ScreenSnapshot], bool],
+    timeout: float = 5.0,
+    advance: Callable[[], object] | None = None,
+) -> ScreenSnapshot:
+    """Return the first screen satisfying ``ready``, e.g.
+    ``lambda screen: screen.contains("READY.")``.
+
+    Timed and advanced as :func:`vice_driver.state.wait_for_state`, whose
+    StateTimeout carries the last screen seen."""
+    return wait_for_state(
+        bm,
+        lambda: parse_screen_response(bm.screen_get()),
+        ready,
+        timeout=timeout,
+        advance=advance,
     )
 
 

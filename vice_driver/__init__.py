@@ -21,15 +21,19 @@ Public surface:
     CHECK_EXEC checkpoints + cpuhistory drains.
   * :mod:`vice_driver.expect` — :class:`Expect` predicate and
     :func:`verify` polling helper for post-action state assertions.
-  * :mod:`vice_driver.clock` — :class:`Clock` protocol and :func:`clock_of`,
-    the clock those waits use.
+  * :mod:`vice_driver.state` — waits on observed state, at execution
+    checkpoints and at stores.
+  * :mod:`vice_driver.clock` — :class:`Clock` protocol, :func:`clock_of`, the
+    clock those waits use, and :class:`MonitorClock`, emulated time.
+  * :mod:`vice_driver.monitor` — :class:`Monitor`, the protocol they are
+    written against.
 
 See ``README.md`` for installation, container setup, and a worked
 "connect → screen-grab → tap a chord" example.
 """
 
-from .binmon import OPCODE, BinMon, BinmonError
-from .clock import Clock, clock_of
+from .binmon import OPCODE, BinMon, BinmonError, BinmonTimeout
+from .clock import C64_NTSC_HZ, C64_PAL_HZ, Clock, MonitorClock, clock_of
 from .coverage import ActionCoverage, Coverage
 from .display import (
     DisplaySnapshot,
@@ -39,9 +43,17 @@ from .display import (
 )
 from .expect import Expect, ExpectPredicate, verify
 from .keys import KEY, canonical_name, chord_to_keys, lookup, text_to_chords
+from .monitor import Monitor
 from .native import native_monitor
-from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii
-from .state import StateTimeout, wait_for_change, wait_for_state
+from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii, wait_for_screen
+from .state import (
+    StateStalled,
+    StateTimeout,
+    wait_for_byte_change,
+    wait_for_change,
+    wait_for_state,
+    wait_for_store,
+)
 from .vice import Vice, memspace
 from .vice_docker import DiskMount, ViceContainer, ViceContainerError
 
@@ -49,6 +61,9 @@ __all__ = [
     "ActionCoverage",
     "BinMon",
     "BinmonError",
+    "BinmonTimeout",
+    "C64_NTSC_HZ",
+    "C64_PAL_HZ",
     "Clock",
     "Coverage",
     "DiskMount",
@@ -56,6 +71,8 @@ __all__ = [
     "Expect",
     "ExpectPredicate",
     "KEY",
+    "Monitor",
+    "MonitorClock",
     "OPCODE",
     "ScreenSnapshot",
     "Vice",
@@ -73,10 +90,14 @@ __all__ = [
     "screencode_to_ascii",
     "text_to_chords",
     "verify",
+    "StateStalled",
     "StateTimeout",
-    "wait_for_state",
+    "wait_for_byte_change",
     "wait_for_change",
+    "wait_for_screen",
+    "wait_for_state",
+    "wait_for_store",
     "write_png",
 ]
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"

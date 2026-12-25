@@ -7,11 +7,10 @@ that keeps the CPU halted between commands, and stops the container on close.
 
 from __future__ import annotations
 
-import time
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
-from .binmon import HISTORY_MAX, MEMSPACE_DRIVE8, MEMSPACE_MAIN, OPCODE, BinMon, BinmonError
+from .binmon import HISTORY_MAX, MEMSPACE_DRIVE8, MEMSPACE_MAIN, BinMon, BinmonError
 from .native import native_monitor
 from .vice_docker import DRIVE_TYPE, ViceContainer, ViceContainerError
 
@@ -58,7 +57,6 @@ class Vice:
         **container: Any,
     ) -> None:
         self.machine, self.drives = machine, dict(drives or {})
-        self._names: dict[int, dict[str, int]] = {}
         self._native = ExitStack()
         if backend == "native":
             if machine != "x64sc" or extra or container or not warp:
@@ -99,10 +97,8 @@ class Vice:
     def _connect(self, timeout: float) -> None:
         assert self.container is not None
         attempts = max(1, int(timeout / CONNECT_RETRY))
-        deadline = time.monotonic() + timeout
         try:
-            self.mon.connect(timeout=5.0, attempts=attempts, retry_delay=CONNECT_RETRY)
-            self.mon.call_keep_halted(OPCODE.PING, timeout=max(1.0, deadline - time.monotonic()))
+            self.mon.connect(timeout=timeout, attempts=attempts, retry_delay=CONNECT_RETRY)
         except BinmonError as exc:
             raise ViceContainerError(
                 f"{self.machine} opened no binary monitor: {exc}\n{self.container.logs()[-2000:]}"
@@ -115,19 +111,15 @@ class Vice:
 
     def names(self, space: int) -> dict[str, int]:
         """``{register name: id}`` of a memspace's CPU, cached."""
-        if space not in self._names:
-            self._names[space] = self.mon.registers_available(space)
-        return self._names[space]
+        return self.mon.register_names(space)
 
     def registers(self, space: int) -> dict[str, int]:
         """``{register name: value}`` of a memspace's CPU."""
-        ids = self.mon.registers_get(space)
-        return {k: ids[v] for k, v in self.names(space).items() if v in ids}
+        return self.mon.registers(space)
 
     def set_registers(self, space: int, **values: int) -> None:
         """Set registers by name (case-insensitive), e.g. ``pc=0x0500, a=0``."""
-        names = self.names(space)
-        self.mon.registers_set({names[k.upper()]: v for k, v in values.items()}, space)
+        self.mon.set_registers(space, **values)
 
     def history(self, space: int, count: int = HISTORY_MAX) -> np.ndarray:
         """The last ``count`` instructions of a memspace's CPU (HISTORY_DTYPE); needs numpy."""
@@ -137,8 +129,7 @@ class Vice:
 
     def clock(self, space: int) -> int:
         """The CPU clock at the start of the memspace's last instruction."""
-        records = self.mon.cpuhistory_get(1, space)
-        return records[-1].cycle if records else 0
+        return self.mon.cycle(space)
 
     def run_until(self, space: int, addr: int, timeout: float) -> bool:
         """Run until the memspace's CPU executes addr (:meth:`BinMon.run_until`)."""
