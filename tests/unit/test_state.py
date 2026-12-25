@@ -9,7 +9,6 @@ from vice_driver import (
     BinmonError,
     Expect,
     MonitorClock,
-    StateStalled,
     StateTimeout,
     verify,
     wait_for_byte_change,
@@ -75,17 +74,22 @@ def test_drive_expectation(monkeypatch):
     assert verify(bm, expect) == (False, 16)
 
 
-def test_a_stopped_machine_is_not_polled():
-    """Without something to run it, a second look cannot differ from the first."""
+def test_a_read_may_run_a_stopped_machine_itself():
+    """A read that resumes to a checkpoint and looks is retried until it is ready."""
     bm = BinMon(auto_resume=False)
+    scans = Mock(side_effect=[0x10, 0x10, 0x20])
+    assert wait_for_state(bm, scans, lambda pc: pc == 0x20) == 0x20
+    assert scans.call_count == 3
+
+
+def test_a_stopped_machine_nothing_runs_expires_at_the_deadline():
+    ticks = Mock(monotonic=Mock(side_effect=[0, 1, 2, 5]))
     looks = Mock(return_value=0)
-    with pytest.raises(StateStalled, match="advance") as error:
-        wait_for_state(bm, looks, bool, timeout=3600)
-    assert error.value.last == 0 and looks.call_count == 1
-    assert wait_for_state(bm, lambda: 1, bool) == 1
     with pytest.raises(StateTimeout) as expired:
-        wait_for_state(bm, looks, bool, timeout=0)
-    assert not isinstance(expired.value, StateStalled)
+        wait_for_state(BinMon(auto_resume=False, clock=ticks), looks, bool, timeout=5)
+    assert expired.value.last == 0 and looks.call_count == 3
+    with pytest.raises(StateTimeout):
+        wait_for_state(BinMon(auto_resume=False), looks, bool, timeout=0.01)
 
 
 def test_a_ready_byte_needs_no_checkpoint():

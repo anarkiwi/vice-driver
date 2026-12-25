@@ -1036,8 +1036,9 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         """Tap a chord of key names or ``(row, col)`` and return its result once released.
 
         The emulator releases it at the first CIA1 read that sees it (observed
-        mode) or after ``frames``. A stopped machine needs ``advance`` to run it
-        between looks. A chord still held after ``timeout`` raises StateTimeout."""
+        mode) or after ``frames``, so a stopped machine needs ``advance`` to run
+        it between looks. A chord still held after ``timeout`` is released and
+        raises StateTimeout."""
         from .state import (  # pylint: disable=import-outside-toplevel,cyclic-import
             StateTimeout,
             wait_for_state,

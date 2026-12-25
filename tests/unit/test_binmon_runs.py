@@ -14,7 +14,6 @@ from vice_driver import (
     BinmonTimeout,
     Monitor,
     MonitorClock,
-    StateStalled,
     StateTimeout,
     binmon,
     wait_for_screen,
@@ -395,8 +394,8 @@ def test_tap_returns_the_result_once_released() -> None:
 
 def test_tap_on_a_stopped_machine_runs_it_with_advance() -> None:
     bm, peer = connected()
-    with pytest.raises(StateStalled, match="advance"):
-        bm.tap(["A"])
+    with pytest.raises(StateTimeout):
+        bm.tap(["A"], timeout=0.01)
     assert peer.matrix == [(row, col, 0) for row in range(8) for col in range(8)]
     ran = []
     peer.tap_results.append(RELEASE_OBSERVED)

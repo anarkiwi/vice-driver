@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.14.1]
+
+### Fixed
+
+- `wait_for_state()` on a monitor that keeps the CPU stopped retries until its deadline again, so a `read` that runs the machine itself works as in 0.13.0. `StateStalled` is removed.
+
 ## [0.14.0]
 
 ### Added
