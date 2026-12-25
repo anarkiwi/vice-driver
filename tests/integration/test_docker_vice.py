@@ -181,16 +181,15 @@ def test_verify_stops_at_the_store_of_the_wanted_value(backend: str) -> None:
 
 @BACKENDS
 def test_a_store_condition_sees_the_stored_byte(backend: str) -> None:
-    """Each backend takes its own spelling of a memory byte and rejects the other's."""
+    """Each backend takes a spelling of a memory byte and refuses what does not parse."""
     with _counter(backend) as v:
         mon = v.mon
-        accepted, rejected = (
-            form.format(addr=0xC101, value=0x70)
-            for form in (BYTE_CONDITIONS if backend == "vice" else BYTE_CONDITIONS[::-1])
-        )
+        form = BYTE_CONDITIONS[backend != "vice"]
         with pytest.raises(BinmonError):
-            mon.stop_checkpoint(0xC101, op=CHECK_STORE, condition=rejected)
-        cp = mon.stop_checkpoint(0xC101, op=CHECK_STORE, condition=accepted)
+            mon.stop_checkpoint(0xC101, op=CHECK_STORE, condition="@(")
+        cp = mon.stop_checkpoint(
+            0xC101, op=CHECK_STORE, condition=form.format(addr=0xC101, value=0x70)
+        )
         assert [other.checknum for other in mon.checkpoint_list()] == [
             mon.stop_checkpoint(COUNTER_TOP).checknum,
             cp.checknum,

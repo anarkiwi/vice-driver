@@ -228,13 +228,16 @@ monitor.keymatrix_tap(chord)
 current = wait_for_change(monitor, lambda: monitor.mem_get(cursor, cursor), previous)
 ```
 
-Without a checkpoint, reads begin immediately. A monitor that keeps the CPU
-stopped (`auto_resume=False`) needs `advance=`, a callback that runs the
-machine between reads, e.g. `lambda: monitor.run_cycles(20_000)`; without
-one the second read raises `StateStalled`, a `StateTimeout`.
+Without a checkpoint, reads begin immediately and repeat until the deadline.
+On a monitor that keeps the CPU stopped (`auto_resume=False`) something must
+run the machine between them: `advance=`, e.g.
+`lambda: monitor.run_cycles(20_000)`, or the `read` callback itself. With
+neither, every read sees the same state and the wait ends in `StateTimeout`
+at the deadline.
 `StateTimeout.last` holds the last observation, or `None` if no checkpoint
 was reached. The deadline is on the monitor's [clock](#clock) and bounds
-retries. Give blocking callbacks their own I/O limits. Use
+retries: under the wall clock it always arrives, under a `MonitorClock` only
+as the machine runs. Give blocking callbacks their own I/O limits. Use
 `coverage.measure(action, name, until=predicate)` to include work through
 an observable completion condition.
 

@@ -47,7 +47,6 @@ from .monitor import Monitor
 from .native import native_monitor
 from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii, wait_for_screen
 from .state import (
-    StateStalled,
     StateTimeout,
     wait_for_byte_change,
     wait_for_change,
@@ -90,7 +89,6 @@ __all__ = [
     "screencode_to_ascii",
     "text_to_chords",
     "verify",
-    "StateStalled",
     "StateTimeout",
     "wait_for_byte_change",
     "wait_for_change",
@@ -100,4 +98,4 @@ __all__ = [
     "write_png",
 ]
 
-__version__ = "0.14.0"
+__version__ = "0.14.1"

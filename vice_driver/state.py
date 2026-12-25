@@ -25,16 +25,6 @@ class StateTimeout(TimeoutError):
         super().__init__(f"State wait expired{where}, last observation: {last!r}")
 
 
-class StateStalled(StateTimeout):
-    """A stopped machine was polled with nothing to run it between observations."""
-
-    def __str__(self) -> str:
-        return (
-            f"the monitor keeps the CPU stopped, so {self.last!r} cannot change: "
-            "wait at a checkpoint, pass advance=, or use wait_for_store"
-        )
-
-
 def wait_for_state(  # pylint: disable=too-many-arguments
     bm: Monitor,
     read: Callable[[], T],
@@ -47,9 +37,9 @@ def wait_for_state(  # pylint: disable=too-many-arguments
 ) -> T:
     """Return the first observation satisfying ready, or raise StateTimeout.
 
-    Direct reads start at once; ``advance`` runs a stopped machine between them.
-    With a checkpoint, each read is a halted snapshot at its next execution.
-    The deadline is on the monitor's clock and bounds retries, not a callback.
+    Direct reads start at once; a stopped machine is run between them by
+    ``advance`` or by ``read`` itself. With a checkpoint, each read is a halted
+    snapshot at its next execution. The deadline is on the monitor's clock.
     """
     if checkpoint is not None and advance is not None:
         raise ValueError("choose a checkpoint or an advance callback")
@@ -71,8 +61,6 @@ def wait_for_state(  # pylint: disable=too-many-arguments
             raise StateTimeout(last, checkpoint)
         if advance is not None:
             advance()
-        elif checkpoint is None and getattr(bm, "auto_resume", True) is False:
-            raise StateStalled(last, None)
 
 
 def wait_for_change(  # pylint: disable=too-many-arguments
