@@ -43,7 +43,7 @@ from .display import (
 )
 from .expect import Expect, ExpectPredicate, verify
 from .keys import KEY, canonical_name, chord_to_keys, lookup, text_to_chords
-from .monitor import Monitor
+from .monitor import Monitor, MonitorMixin
 from .native import native_monitor
 from .screen import ScreenSnapshot, parse_screen_response, screencode_to_ascii, wait_for_screen
 from .state import (
@@ -71,6 +71,7 @@ __all__ = [
     "ExpectPredicate",
     "KEY",
     "Monitor",
+    "MonitorMixin",
     "MonitorClock",
     "OPCODE",
     "ScreenSnapshot",
@@ -98,4 +99,4 @@ __all__ = [
     "write_png",
 ]
 
-__version__ = "0.14.1"
+__version__ = "0.15.0"

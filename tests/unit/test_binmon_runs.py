@@ -22,6 +22,7 @@ from vice_driver.binmon import (
     CHECK_EXEC,
     CHECK_LOAD,
     CHECK_STORE,
+    DRIVE_ATTACH_DELAY,
     EVENT_REQ_ID,
     LONGEST_INSTRUCTION,
     MEMSPACE_DRIVE8,
@@ -344,6 +345,103 @@ def test_run_cycles_starts_an_empty_history_and_needs_one() -> None:
     peer.execute = lambda count: None  # type: ignore[method-assign]
     with pytest.raises(BinmonError, match="CPU history"):
         bm.run_cycles(10)
+
+
+def _slowed(peer: FakeMonitor, done: int) -> None:
+    """Make every step time out after ``done`` of its instructions."""
+    peer.step_end = lambda: None
+    peer.execute = lambda count: FakeMonitor.execute(peer, min(count, done))  # type: ignore[method-assign]
+
+
+def test_run_cycles_takes_up_a_timed_out_step_while_the_clock_moves() -> None:
+    bm, peer = connected()
+    _slowed(peer, 5)
+    bm.run_cycles(1000)
+    assert 1000 <= peer.cycles[-1] <= 1000 + peer.cost
+    steps = _steps(peer)
+    assert steps[:2] == [1000 // LONGEST_INSTRUCTION, 1] and len(steps) > 4
+    assert peer.opcodes().count(OPCODE.PING) == len(steps) and not peer.running
+
+
+def test_run_cycles_gives_up_on_a_timeout_with_no_cycle_run() -> None:
+    bm, peer = connected()
+    _slowed(peer, 0)
+    with pytest.raises(BinmonTimeout, match="advance_instructions"):
+        bm.run_cycles(1000)
+    assert _steps(peer) == [1000 // LONGEST_INSTRUCTION, 1]
+
+
+def test_run_cycles_of_a_clock_that_stands_is_an_error() -> None:
+    bm, peer = connected()
+    peer.execute = lambda count: None  # type: ignore[method-assign]
+    with pytest.raises(BinmonError, match="memspace 1 stands"):
+        bm.run_cycles(1000, memspace=MEMSPACE_DRIVE8)
+    assert _steps(peer) == [1000 // LONGEST_INSTRUCTION]
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_attaching_with_wait_runs_the_drive_past_its_attach_delay(flush: bool) -> None:
+    bm, peer = connected(auto_resume=True)
+    peer.cost, peer.cycles = 7, [100]
+    (bm.flush_drive if flush else bm.attach_drive)("disk.d64", unit=9, wait=True)
+    assert peer.requests[0] == (OPCODE.DRIVE_ATTACH, b"\x09\x00\x08disk.d64")
+    ran = peer.cycles[-1] - 100 - DRIVE_ATTACH_DELAY
+    assert LONGEST_INSTRUCTION <= ran < LONGEST_INSTRUCTION * (1 + peer.cost)
+    assert {body[0] for op, body in peer.requests if op == OPCODE.CPUHISTORY_GET} == {
+        MEMSPACE_DRIVE8 + 1
+    }
+    assert min(_steps(peer)) >= LONGEST_INSTRUCTION
+    assert OPCODE.EXIT not in peer.opcodes() and not peer.running
+    bm.attach_drive("disk.d64")
+    assert peer.opcodes()[-2:] == [OPCODE.DRIVE_ATTACH, OPCODE.EXIT]
+
+
+def _emulated(hz: float = 1) -> tuple[BinMon, FakeMonitor, int]:
+    """A stopped connection timed by its own cycle counter, and its stop at TARGET."""
+    bm, peer = connected()
+    bm.clock = MonitorClock(bm, hz=hz)
+    peer.registers[REGISTER_IDS["PC"]] = 0x0800
+    return bm, peer, bm.stop_checkpoint(TARGET).checknum
+
+
+def _exits(peer: FakeMonitor) -> int:
+    return peer.opcodes().count(OPCODE.EXIT)
+
+
+def test_a_run_the_monitor_gave_up_on_goes_on_while_its_clock_is_short_of_the_deadline() -> None:
+    bm, peer, stop = _emulated()
+    peer.runs.extend([lambda: peer.execute(10), lambda: peer.execute(10), lambda: peer.stop(stop)])
+    bm.run_until_pc(TARGET, timeout=100)
+    assert _exits(peer) == 3 and not peer.running
+    peer.runs.extend([lambda: peer.execute(10), lambda: peer.stop(stop)])
+    assert bm.run_until(TARGET, timeout=100) is True and _exits(peer) == 5
+
+
+BUDGETED = {
+    "run_until": lambda bm, stop: bm.run_until(TARGET, timeout=100),
+    "run_until_pc": lambda bm, stop: bm.run_until_pc(TARGET, timeout=100),
+    "wait_for_checkpoints": lambda bm, stop: bm.wait_for_checkpoints([stop], timeout=100),
+}
+
+
+@pytest.mark.parametrize("wait", BUDGETED)
+def test_a_run_ends_at_the_deadline_of_the_monitor_clock(wait: str) -> None:
+    bm, peer, stop = _emulated()
+    peer.runs.extend([lambda: peer.execute(30)] * 5)
+    if wait == "run_until":
+        assert BUDGETED[wait](bm, stop) is False
+    else:
+        with pytest.raises(BinmonTimeout, match="timed out"):
+            BUDGETED[wait](bm, stop)
+    assert _exits(peer) == 2 and peer.cycles[-1] == 120 and not peer.running
+
+
+def test_a_run_ends_at_the_first_timeout_in_which_the_clock_stood() -> None:
+    bm, peer, _ = _emulated()
+    peer.runs.append(lambda: peer.execute(3))
+    with pytest.raises(BinmonTimeout):
+        bm.run_until_pc(TARGET, timeout=100)
+    assert _exits(peer) == 2 and peer.opcodes().count(OPCODE.PING) == 2
 
 
 def test_a_step_reports_what_ended_it_early() -> None:
