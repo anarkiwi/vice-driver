@@ -56,7 +56,10 @@ a local vagrant-moses C64 over a private socket pair.
   use, [settable per monitor](#clock) and by default the wall clock;
   `MonitorClock` is emulated time.
 - **`vice_driver.monitor`** — `Monitor`, the protocol the waits, `verify()`
-  and `Coverage` are typed against. `BinMon` is one.
+  and `Coverage` are typed against, and `MonitorMixin`, which gives
+  [another monitor](#writing-a-monitor) what `BinMon` derives from its commands.
+- **`vice_driver.protocol`** — the protocol's constants, errors and records,
+  also importable from `vice_driver.binmon`, and `parse_cpuhistory()`.
 
 ## Requirements
 
@@ -154,19 +157,39 @@ cache dump and check drive status before closing. The
 [C128 integration test](tests/integration/test_docker_vice.py) uses a read
 of track 1 after formatting the directory on track 40.
 
+## Changing disks
+
+`attach_drive(path, unit=8, drive=0)` attaches an image and `flush_drive`
+writes one back by attaching it again. VICE stages either as a disk change:
+for `DRIVE_ATTACH_DELAY` cycles of the drive the head reads nothing and the
+write-protect sensor shows the disk leaving and arriving. Pass `wait=True`,
+or call `wait_for_disk(unit)` straight after, to run the machine until the
+disk is readable; the CPU is then stopped. It counts the drive's own clock,
+so it holds for a write-protected disk and any drive with CPU history. A
+1581 and the native backend change disks at once, and only run the cycles.
+
 ## Running to a stop
 
 Every call below resumes the CPU and returns with it stopped, also when it
-fails. `timeout` is in wall-clock seconds.
+fails.
 
-| call | runs until | on timeout | stopped elsewhere (other checkpoint, JAM) |
-| --- | --- | --- | --- |
-| `run_until(addr, memspace, timeout)` | that CPU executes `addr` | `False` | `False` |
-| `run_until_pc(addr, timeout, condition=None)` | the main CPU executes `addr` (where `condition` holds) | `BinmonTimeout` | `BinmonError` |
-| `wait_for_checkpoints(checknums, timeout)` | one of them hits; returns those hit | `BinmonTimeout` | `BinmonError` |
-| `wait_for_checkpoint(checknum, timeout)` | it hits | `BinmonTimeout` | `BinmonError` |
-| `advance_instructions(count, timeout=)` | `count` instructions are done | `BinmonTimeout` | `BinmonError` |
-| `run_cycles(count, timeout=)` | `cycle()` has advanced by `count` | `BinmonTimeout` | `BinmonError` |
+| call | runs until | `timeout` is | on timeout | stopped elsewhere (other checkpoint, JAM) |
+| --- | --- | --- | --- | --- |
+| `run_until(addr, memspace, timeout)` | that CPU executes `addr` | a budget | `False` | `False` |
+| `run_until_pc(addr, timeout, condition=None)` | the main CPU executes `addr` (where `condition` holds) | a budget | `BinmonTimeout` | `BinmonError` |
+| `wait_for_checkpoints(checknums, timeout)` | one of them hits; returns those hit | a budget | `BinmonTimeout` | `BinmonError` |
+| `wait_for_checkpoint(checknum, timeout)` | it hits | a budget | `BinmonTimeout` | `BinmonError` |
+| `run_cycles(count, timeout=, memspace=0)` | `cycle(memspace)` has advanced by `count` | a stall limit | `BinmonTimeout` | `BinmonError` |
+| `advance_instructions(count, timeout=)` | `count` instructions are done | wall seconds | `BinmonTimeout` | `BinmonError` |
+
+A budget is seconds of the monitor's [clock](#clock), as for the
+[state waits](#waiting-for-state): wall seconds by default, emulated seconds
+under a `MonitorClock`. The monitor looks at the clock every `timeout` wall
+seconds and gives up when it has passed the budget or has not moved since
+the last look. A stall limit is that second rule alone: `run_cycles` ends at
+its count however slowly the emulator runs, and fails only when `timeout`
+wall seconds pass with no cycle run. A step given up on has run one
+instruction more than it had by then.
 
 `stop_checkpoint(start, end=None, op=CHECK_EXEC, memspace=0, condition=None)`
 returns a stop-on-hit checkpoint, installed disabled once per connection and
@@ -180,8 +203,8 @@ with bm.enabled(done, failed):
 ```
 
 A condition compares registers and numbers (`A == $7f`). A memory byte is
-`@cpu:($c000)` to VICE and `@($c000)` to vagrant-moses; VICE conditions read
-main-CPU memory only. A watchpoint's condition sees memory after the access.
+`@cpu:($c000)` and is read from main-CPU memory, for a drive's checkpoint
+too. A watchpoint's condition sees memory after the access.
 
 `cycle(memspace=0)` is the CPU clock at the start of the last executed
 instruction, from CPU history. `run_cycles(count)` steps the main CPU
@@ -208,6 +231,18 @@ and raises `StateTimeout`. `type_text` taps chord after chord; give it an
 `advance` that runs the program through a scan if it must see keys up
 between repeats.
 
+## Writing a monitor
+
+`MonitorMixin` holds everything `BinMon` builds from other commands, with no
+knowledge of sockets or frames. A class that inherits it and defines its
+abstract methods, one command each, is a `Monitor` with the same
+`stop_checkpoint`, `enabled`, `run_until_pc`, `wait_for_checkpoint`, `cycle`,
+`run_cycles`, `wait_for_disk`, `cpuhistory_get`, `register_names`, `registers`,
+`set_registers`, `tap`, `pressed` and `type_text`. It calls
+`MonitorMixin.__init__()` and, from its `checkpoint_delete`,
+`self._forget(checknum)`; `self._forget()` drops everything cached when it
+takes another machine.
+
 ## Waiting for state
 
 Use a predicate over RAM, registers or a compound observation. Supply the
@@ -232,12 +267,12 @@ Without a checkpoint, reads begin immediately and repeat until the deadline.
 On a monitor that keeps the CPU stopped (`auto_resume=False`) something must
 run the machine between them: `advance=`, e.g.
 `lambda: monitor.run_cycles(20_000)`, or the `read` callback itself. With
-neither, every read sees the same state and the wait ends in `StateTimeout`
-at the deadline.
+neither, every read sees the same state and the wait ends in `StateTimeout`:
+at the deadline under the wall clock, and after the first read under a
+`MonitorClock`, which stands still while nothing runs the machine.
 `StateTimeout.last` holds the last observation, or `None` if no checkpoint
 was reached. The deadline is on the monitor's [clock](#clock) and bounds
-retries: under the wall clock it always arrives, under a `MonitorClock` only
-as the machine runs. Give blocking callbacks their own I/O limits. Use
+retries. Give blocking callbacks their own I/O limits. Use
 `coverage.measure(action, name, until=predicate)` to include work through
 an observable completion condition.
 
@@ -245,8 +280,8 @@ an observable completion condition.
 at `addr` once it equals an int `ready` or satisfies a predicate, and
 `wait_for_byte_change(monitor, addr, previous)` once it differs. The byte is
 read with the CPU stopped; if it is not ready the CPU runs to a CHECK_STORE
-checkpoint on `addr`, conditional on the value where the monitor can say so,
-else re-read at every store. Only CPU stores are seen: sample a device
+checkpoint on `addr`, conditional on an int `ready` in main memory, else
+re-read at every store. Only CPU stores are seen: sample a device
 register with a checkpoint or `Expect.poll_interval`. Afterwards the CPU
 runs if the monitor auto-resumes and is stopped otherwise.
 
@@ -270,8 +305,8 @@ monitor.clock.sleep(0.5)                           # half an emulated second
 
 It needs CPU history and leaves the CPU stopped, so use it with
 `auto_resume=False`. A monitor without a `clock` uses the wall clock.
-`BinMon` socket timeouts and connection retries always do, as do the
-`timeout`s of the [runs to a stop](#running-to-a-stop).
+`BinMon` socket timeouts and connection retries always do. The
+[runs to a stop](#running-to-a-stop) are budgeted on the same clock.
 
 ## Testing
 

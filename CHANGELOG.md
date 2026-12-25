@@ -6,6 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project uses semantic-versioning-ish tags but the v0.x line is
 still pre-stable.
 
+## [0.15.0]
+
+### Added
+
+- `MonitorMixin`: the methods `BinMon` derives from its primitive commands, for any monitor to inherit. `BinMon` inherits it.
+- `vice_driver.protocol`: the constants, errors and records that were defined in `vice_driver.binmon`, which still exports them, and `parse_cpuhistory()`.
+
+- `attach_drive(..., wait=True)`, `flush_drive(..., wait=True)` and `wait_for_disk(unit)` run the machine until the drive can read the attached disk, `DRIVE_ATTACH_DELAY` cycles of the drive's clock.
+- `run_cycles(count, timeout, memspace)` counts the cycles of any CPU with history.
+
+### Changed
+
+- The `timeout` of `run_until()`, `run_until_pc()`, `wait_for_checkpoints()` and `wait_for_checkpoint()` is a budget on the monitor's clock: emulated seconds under a `MonitorClock`, wall seconds as before otherwise. A run still short of it is taken up again while the clock moves.
+- `run_cycles()` takes up a step that outlasts `timeout` as long as the cycle counter moved, and raises `BinmonTimeout` only when it did not. A clock that stands through a finished step raises `BinmonError`.
+- `wait_for_store()` and `verify()` state an exact main-memory byte as `@cpu:($addr) == $value` only. A monitor that refuses it raises `BinmonError`. `state.BYTE_CONDITIONS` is `state.BYTE_CONDITION`.
+- The `native` extra requires vagrant-moses 0.63.0, which reads that form.
+- `wait_for_state()` raises `StateTimeout` when a direct read with no `advance` leaves the monitor's clock where it was, since its deadline could not arrive.
+- `binmon._matrix_keys` is `protocol.matrix_keys`.
+
+### Fixed
+
+- `advance_instructions()` that timed out left VICE holding the rest of its count, which stopped the next run early. It now spends the count with a step of one instruction before raising `BinmonTimeout`.
+
 ## [0.14.1]
 
 ### Fixed

@@ -24,9 +24,11 @@ from vice_driver import (
     verify,
     wait_for_byte_change,
     wait_for_state,
+    wait_for_store,
 )
 from vice_driver.binmon import (
     CHECK_STORE,
+    DRIVE_ATTACH_DELAY,
     LONGEST_INSTRUCTION,
     MEMSPACE_MAIN,
     RELEASE_OBSERVED,
@@ -34,7 +36,7 @@ from vice_driver.binmon import (
     BinmonError,
 )
 from vice_driver.history import accesses
-from vice_driver.state import BYTE_CONDITIONS
+from vice_driver.state import BYTE_CONDITION
 from vice_driver.vice import Vice, memspace
 from vice_driver.vice_docker import ViceContainer
 
@@ -181,14 +183,13 @@ def test_verify_stops_at_the_store_of_the_wanted_value(backend: str) -> None:
 
 @BACKENDS
 def test_a_store_condition_sees_the_stored_byte(backend: str) -> None:
-    """Each backend takes a spelling of a memory byte and refuses what does not parse."""
+    """Both backends take the one spelling of a memory byte and refuse what does not parse."""
     with _counter(backend) as v:
         mon = v.mon
-        form = BYTE_CONDITIONS[backend != "vice"]
         with pytest.raises(BinmonError):
             mon.stop_checkpoint(0xC101, op=CHECK_STORE, condition="@(")
         cp = mon.stop_checkpoint(
-            0xC101, op=CHECK_STORE, condition=form.format(addr=0xC101, value=0x70)
+            0xC101, op=CHECK_STORE, condition=BYTE_CONDITION.format(addr=0xC101, value=0x70)
         )
         assert [other.checknum for other in mon.checkpoint_list()] == [
             mon.stop_checkpoint(COUNTER_TOP).checknum,
@@ -224,6 +225,80 @@ def test_a_wait_that_times_out_leaves_the_cpu_stopped(backend: str) -> None:
         mon.run_until_pc(COUNTER_STORED, condition="A == $7f")
         assert mon.mem_get(0xC101, 0xC101) == b"\x7f"
         assert v.registers(MEMSPACE_MAIN)["PC"] == COUNTER_STORED
+
+
+@BACKENDS
+def test_a_run_is_budgeted_in_emulated_time_after_an_abandoned_step(backend: str) -> None:
+    """A step given up on leaves no count behind to stop the next run short."""
+    with _counter(backend) as v:
+        mon = v.mon
+        with pytest.raises(BinmonTimeout):
+            mon.advance_instructions(0xFFFF, timeout=0)
+        assert _stopped(v)
+        mon.clock = clock = MonitorClock(mon, C64_PAL_HZ)
+        begun = clock.monotonic()
+        assert mon.run_until(0xC200, timeout=2) is False
+        assert _stopped(v) and clock.monotonic() - begun >= 2
+        begun = clock.monotonic()
+        with pytest.raises(BinmonTimeout):
+            mon.run_until_pc(0xC200, timeout=0.5)
+        assert _stopped(v) and clock.monotonic() - begun >= 0.5
+
+
+@BACKENDS
+def test_run_cycles_outlasts_steps_slower_than_their_timeout(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkpoint event per instruction makes a full step outlast its timeout."""
+    with _counter(backend) as v:
+        mon = v.mon
+        mon.checkpoint_set(0xC000, 0xC0FF)
+        abandoned = []
+        step = mon.advance_instructions
+
+        def stepping(count: int = 1, *args, **kwargs) -> None:
+            try:
+                step(count, *args, **kwargs)
+            except BinmonTimeout:
+                abandoned.append(count)
+                raise
+
+        monkeypatch.setattr(mon, "advance_instructions", stepping)
+        start = mon.cycle()
+        mon.run_cycles(1_000_000, timeout=0.01)
+        assert abandoned and _stopped(v)
+        assert 0 <= mon.cycle() - start - 1_000_000 < 2 * LONGEST_INSTRUCTION
+
+
+@pytest.mark.docker
+@AVAILABLE
+def test_attaching_with_wait_returns_when_the_1541_reads_the_disk() -> None:
+    """The DOS copy of the write-protect sensor follows VICE's staged disk swap."""
+    BUILD.mkdir(parents=True, exist_ok=True)
+    image = BUILD / "swap.d64"
+    image.write_bytes(bytes(174848))
+    with Vice({8: ("1541", str(image))}, image=IMAGE) as v:
+        mon, space = v.mon, memspace(8)
+        assert v.container is not None
+        path = v.container.drive_image_path(8)
+
+        def sensor() -> int:
+            return mon.mem_get(0x1E, 0x1E, memspace=space)[0]
+
+        mon.run_cycles(DRIVE_ATTACH_DELAY, memspace=space)
+        assert sensor() == 0x10
+        mon.attach_drive(path)
+        mon.run_cycles(DRIVE_ATTACH_DELAY // 6, memspace=space)
+        assert sensor() == 0
+        begun = mon.cycle(space)
+        mon.flush_drive(path, wait=True)
+        ran = mon.cycle(space) - begun - DRIVE_ATTACH_DELAY
+        assert LONGEST_INSTRUCTION <= ran < LONGEST_INSTRUCTION * (1 + LONGEST_INSTRUCTION)
+        assert _stopped(v)
+        mon.clock = MonitorClock(mon, C64_PAL_HZ)
+        assert wait_for_store(mon, 0x1E, 0x10, memspace=space, timeout=0.1) == 0x10
+        mon.run_cycles(DRIVE_ATTACH_DELAY, memspace=space)
+        assert sensor() == 0x10
 
 
 @BACKENDS

@@ -58,7 +58,7 @@ def test_checkpoint_snapshot(monkeypatch):
     assert error.value.last == 2
     assert error.value.checkpoint == 0x1234
     assert bm.auto_resume
-    assert [call.kwargs["timeout"] for call in run.call_args_list] == [9, 7, 5]
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == [10, 9, 8]
     assert all(call.kwargs["memspace"] == MEMSPACE_DRIVE8 for call in run.call_args_list)
 
 
@@ -82,6 +82,35 @@ def test_a_read_may_run_a_stopped_machine_itself():
     assert scans.call_count == 3
 
 
+def test_a_read_that_moves_an_emulated_clock_is_retried():
+    """The sentinel scan on a machine clock: each read runs the machine, so time passes."""
+    cycles = iter(range(100, 1100, 100))
+    bm = BinMon(auto_resume=False, clock=Mock(monotonic=lambda: now[0]))
+    now = [0]
+
+    def scan():
+        now[0] = next(cycles)
+        return now[0]
+
+    assert wait_for_state(bm, scan, lambda cycle: cycle == 300, timeout=500) == 300
+    with pytest.raises(StateTimeout) as expired:
+        wait_for_state(bm, scan, lambda cycle: False, timeout=250)
+    assert expired.value.last == 600
+
+
+def test_a_clock_no_read_moves_expires_the_wait_at_once():
+    """Nothing runs the machine, so an emulated deadline would never arrive."""
+    bm = BinMon(auto_resume=False, clock=Mock(monotonic=Mock(return_value=42.0)))
+    looks = Mock(return_value=0)
+    with pytest.raises(StateTimeout) as expired:
+        wait_for_state(bm, looks, bool, timeout=3600)
+    assert expired.value.last == 0 and looks.call_count == 1
+    ran = Mock()
+    with pytest.raises(StopIteration):
+        wait_for_state(bm, iter([0, 0, 0]).__next__, bool, timeout=3600, advance=ran)
+    assert ran.call_count == 3
+
+
 def test_a_stopped_machine_nothing_runs_expires_at_the_deadline():
     ticks = Mock(monotonic=Mock(side_effect=[0, 1, 2, 5]))
     looks = Mock(return_value=0)
@@ -100,28 +129,22 @@ def test_a_ready_byte_needs_no_checkpoint():
     assert peer.opcodes() == [OPCODE.MEM_GET] * 2
 
 
-@pytest.mark.parametrize(
-    ("accepted", "condition"),
-    [(b"@cpu:", b"@cpu:($1234) == $07"), (b"@(", b"@($1234) == $07")],
-)
-def test_an_exact_byte_is_waited_for_with_a_conditional_store_stop(accepted, condition):
+def test_an_exact_byte_is_waited_for_with_a_conditional_store_stop():
     bm, peer = connected()
-    peer.accepts = lambda text: text.startswith(accepted)
     peer.runs.append(lambda: peer.count(ADDR, range(1, 256)))
     seen = []
-    peer.accepts = lambda text: seen.append(text) or text.startswith(accepted)
+    peer.accepts = lambda text: seen.append(text) or True
     assert wait_for_store(bm, ADDR, 7) == 7
-    assert peer.memory[ADDR] == 7 and seen[-1] == condition
+    assert peer.memory[ADDR] == 7 and seen == [b"@cpu:($1234) == $07"]
     assert peer.opcodes().count(OPCODE.EXIT) == 1 and not peer.points and not peer.running
 
 
-def test_without_conditions_every_store_is_checked():
+def test_a_monitor_refusing_the_condition_fails_the_wait_and_keeps_no_checkpoint():
     bm, peer = connected()
     peer.accepts = lambda _text: False
-    peer.runs.extend([lambda v=v: peer.count(ADDR, range(v, 256)) for v in range(1, 8)])
-    assert wait_for_store(bm, ADDR, 7) == 7
-    assert peer.opcodes().count(OPCODE.EXIT) == 7
-    assert [point[3] for point in peer.points.values()] == [False]
+    with pytest.raises(BinmonError, match="0x22"):
+        wait_for_store(bm, ADDR, 7)
+    assert not peer.points and not peer.running
 
 
 def test_a_predicate_or_a_drive_byte_uses_a_plain_store_stop():

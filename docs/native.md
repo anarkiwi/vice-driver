@@ -14,8 +14,9 @@ with Vice(backend="native") as vm:
     assert vm.mon.mem_get(0x0400, 0x0400) == b"A"
 ```
 
-Checkpoint conditions on the local machine take one comparison and name a
-memory byte `@($c000)`; `wait_for_store` and `verify` choose the form.
+Checkpoint conditions on the local machine take one comparison. They name a
+main-memory byte `@cpu:($c000)` as VICE does, the form `wait_for_store` and
+`verify` use, which needs vagrant-moses 0.63.0.
 
 `Vice` keeps the CPU stopped between calls. For applications that use
 keyboard taps and inspect the screen while the CPU runs, pass a prepared

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
-from .binmon import CHECK_STORE, MEMSPACE_MAIN, BinmonError, BinmonTimeout, Checkpoint
 from .clock import clock_of
-from .monitor import Monitor
+from .protocol import CHECK_STORE, MEMSPACE_MAIN, BinmonTimeout, Checkpoint
+
+if TYPE_CHECKING:
+    from .monitor import Monitor
 
 T = TypeVar("T")
 
 # How a stop condition names a main-CPU memory byte: VICE, then vagrant-moses.
-BYTE_CONDITIONS = ("@cpu:(${addr:04x}) == ${value:02x}", "@(${addr:04x}) == ${value:02x}")
+BYTE_CONDITION = "@cpu:(${addr:04x}) == ${value:02x}"
 
 
 class StateTimeout(TimeoutError):
@@ -39,25 +41,30 @@ def wait_for_state(  # pylint: disable=too-many-arguments
 
     Direct reads start at once; a stopped machine is run between them by
     ``advance`` or by ``read`` itself. With a checkpoint, each read is a halted
-    snapshot at its next execution. The deadline is on the monitor's clock.
+    snapshot at its next execution. The deadline is on the monitor's clock; a
+    clock that a direct read leaves standing cannot reach it and expires the wait.
     """
     if checkpoint is not None and advance is not None:
         raise ValueError("choose a checkpoint or an advance callback")
     clock = clock_of(bm)
-    deadline = clock.monotonic() + timeout
+    now = clock.monotonic()
+    deadline = now + timeout
     last = None
     while True:
+        seen = now
         if checkpoint is None:
             last = read()
         else:
-            remaining = deadline - clock.monotonic()
+            remaining = deadline - now
             if remaining <= 0 or not bm.run_until(checkpoint, memspace=memspace, timeout=remaining):
                 raise StateTimeout(last, checkpoint)
             with bm.halted():
                 last = read()
         if ready(last):
             return last
-        if clock.monotonic() >= deadline:
+        now = clock.monotonic()
+        frozen = now == seen and checkpoint is None and advance is None
+        if now >= deadline or frozen:
             raise StateTimeout(last, checkpoint)
         if advance is not None:
             advance()
@@ -92,14 +99,8 @@ def _store_checkpoint(
     value ``ready``. Conditions read main-CPU memory, so a drive's byte and a
     predicate are checked by the caller at every store."""
     if not callable(ready) and memspace == MEMSPACE_MAIN:
-        for form in BYTE_CONDITIONS:
-            try:
-                condition = form.format(addr=addr, value=ready)
-                return bm.stop_checkpoint(addr, op=CHECK_STORE, condition=condition), True
-            except BinmonTimeout:
-                raise
-            except BinmonError:
-                continue
+        condition = BYTE_CONDITION.format(addr=addr, value=ready)
+        return bm.stop_checkpoint(addr, op=CHECK_STORE, condition=condition), True
     return bm.stop_checkpoint(addr, op=CHECK_STORE, memspace=memspace), False
 
 

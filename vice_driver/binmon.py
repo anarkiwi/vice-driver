@@ -19,11 +19,46 @@ import struct
 import threading
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Optional
 
 from .clock import Clock
-from .keys import chord_to_keys, lookup, text_to_chords
+from .monitor import MonitorMixin
+from .protocol import (  # noqa: F401  pylint: disable=unused-import
+    CHECK_EXEC,
+    CHECK_LOAD,
+    CHECK_STORE,
+    CHECKPOINT_INFO,
+    DEFAULT_TIMEOUT,
+    DRIVE_ATTACH_DELAY,
+    ERR_OK,
+    EVENT_REQ_ID,
+    HISTORY_MAX,
+    LONGEST_INSTRUCTION,
+    MEMSPACE_DRIVE8,
+    MEMSPACE_DRIVE9,
+    MEMSPACE_DRIVE10,
+    MEMSPACE_DRIVE11,
+    MEMSPACE_MAIN,
+    OPCODE,
+    REGISTER_IDS,
+    RELEASE_MANUAL,
+    RELEASE_NONE,
+    RELEASE_OBSERVED,
+    RELEASE_TIMEOUT,
+    RESOURCE_INT,
+    RESOURCE_STRING,
+    TAP_MODE_FIXED,
+    TAP_MODE_OBSERVED,
+    BinmonError,
+    BinmonResponse,
+    BinmonTimeout,
+    Checkpoint,
+    CpuHistoryRecord,
+    MatrixKey,
+    TapResult,
+    matrix_keys,
+    parse_cpuhistory,
+)
 
 log = logging.getLogger(__name__)
 
@@ -31,103 +66,6 @@ STX = 0x02
 API_VERSION = 0x02
 REQ_HEADER_LEN = 11
 RESP_HEADER_LEN = 12
-
-
-class OPCODE:
-    """Binmon opcode constants. Values verified against
-    src/monitor/monitor_binary.c in asid-vice."""
-
-    # Standard binmon
-    MEM_GET = 0x01
-    MEM_SET = 0x02
-    CHECKPOINT_GET = 0x11
-    CHECKPOINT_SET = 0x12
-    CHECKPOINT_DELETE = 0x13
-    CHECKPOINT_LIST = 0x14
-    CHECKPOINT_TOGGLE = 0x15
-    CONDITION_SET = 0x22
-    REGISTERS_GET = 0x31
-    REGISTERS_SET = 0x32
-    DUMP = 0x41
-    UNDUMP = 0x42
-    RESOURCE_GET = 0x51
-    RESOURCE_SET = 0x52
-    ADVANCE_INSTRUCTIONS = 0x71
-    KEYBOARD_FEED = 0x72  # ASCII into KERNAL buffer (does not touch matrix)
-    EXECUTE_UNTIL_RETURN = 0x73
-    PING = 0x81
-    BANKS_AVAILABLE = 0x82
-    REGISTERS_AVAILABLE = 0x83
-    DISPLAY_GET = 0x84
-    VICE_INFO = 0x85
-    CPUHISTORY_GET = 0x86
-    PALETTE_GET = 0x91
-    JOYPORT_SET = 0xA2
-    USERPORT_SET = 0xB2
-    EXIT = 0xAA
-    QUIT = 0xBB
-    RESET = 0xCC
-    AUTOSTART = 0xDD
-
-    # asid-vice extensions (see asid-vice README)
-    KEYMATRIX_SET = 0x74
-    KEYMATRIX_TAP = 0x75
-    KEYMATRIX_GET = 0x76
-    SCREEN_GET = 0x77
-    DRIVE_ATTACH = 0x78
-    VIDEO_RECORD = 0x79
-
-    # Unsolicited events
-    JAM = 0x61
-    STOPPED = 0x62
-    RESUMED = 0x63
-
-
-# Tap modes for KEYMATRIX_TAP body:
-TAP_MODE_OBSERVED = 0  # release on first observed CIA1 read of the injected bit
-TAP_MODE_FIXED = 1  # hold for fixed N frames
-
-# release_reason values from KEYMATRIX_GET body:
-RELEASE_NONE = 0
-RELEASE_OBSERVED = 1
-RELEASE_TIMEOUT = 2
-RELEASE_MANUAL = 3
-
-# Checkpoint operation flags (montypes.h MEMORY_OP).
-CHECK_LOAD = 0x01
-CHECK_STORE = 0x02
-CHECK_EXEC = 0x04
-
-# Memspace selectors used by checkpoint_set / cpuhistory_get / mem_get.
-# Verified against monitor_binary.c get_requested_memspace().
-MEMSPACE_MAIN = 0  # e_comp_space (C64 main CPU)
-MEMSPACE_DRIVE8 = 1
-MEMSPACE_DRIVE9 = 2
-MEMSPACE_DRIVE10 = 3
-MEMSPACE_DRIVE11 = 4
-
-# CPUHISTORY_GET returns at most this many instructions.
-HISTORY_MAX = 0xFFFF
-
-EVENT_REQ_ID = 0xFFFFFFFF
-CHECKPOINT_INFO = 0x11
-
-ERR_OK = 0x00
-
-# Bound of one command's round trip, in wall-clock seconds.
-DEFAULT_TIMEOUT = 5.0
-
-# Cycles of the longest 6510 instruction, the undocumented read-modify-writes included.
-LONGEST_INSTRUCTION = 8
-
-# VICE monitor.h ids of the 6502 registers, for when REGISTERS_AVAILABLE is not asked.
-REGISTER_IDS = {"A": 0, "X": 1, "Y": 2, "PC": 3, "SP": 4, "FL": 5}
-
-MatrixKey = str | tuple[int, int]
-
-# RESOURCE_SET value types.
-RESOURCE_STRING = 0x00
-RESOURCE_INT = 0x01
 
 
 def _counted(text: str | bytes) -> bytes:
@@ -148,114 +86,7 @@ def _path_field(path: str, empty_ok: bool) -> bytes:
     return _counted(raw)
 
 
-class BinmonError(RuntimeError):
-    """Raised when the emulator returns a non-zero error code or framing breaks."""
-
-
-class BinmonTimeout(BinmonError, TimeoutError):
-    """The emulator did not answer, or a run did not stop, within its timeout."""
-
-
-def _matrix_keys(keys: Iterable[MatrixKey]) -> list[tuple[int, int]]:
-    """Matrix positions of ``keys``: ``vice_driver.keys`` names or ``(row, col)``."""
-    return [lookup(key) if isinstance(key, str) else (key[0], key[1]) for key in keys]
-
-
-@dataclass
-class BinmonResponse:
-    opcode: int
-    err: int
-    req_id: int
-    body: bytes
-
-
-@dataclass
-class Checkpoint:
-    """Decoded CHECKPOINT_INFO (response 0x11) body — 23 bytes.
-
-    Layout per monitor_binary_response_checkpoint_info():
-      [0..3]   checknum (u32 LE) — opaque ID assigned by VICE
-      [4]      hit flag (1 if this info is being delivered as a hit
-               event, 0 if from a get/set/list reply)
-      [5..6]   start_addr (u16 LE)
-      [7..8]   end_addr (u16 LE), inclusive
-      [9]      stop when hit
-      [10]     enabled
-      [11]     op bitmask (CHECK_LOAD|CHECK_STORE|CHECK_EXEC)
-      [12]     temporary
-      [13..16] hit_count (u32 LE)
-      [17..20] ignore_count (u32 LE)
-      [21]     has_condition
-      [22]     memspace
-    """
-
-    checknum: int
-    hit: bool
-    start: int
-    end: int
-    stop_when_hit: bool
-    enabled: bool
-    op: int
-    temporary: bool
-    hit_count: int
-    ignore_count: int
-    has_condition: bool
-    memspace: int
-
-
-@dataclass
-class CpuHistoryRecord:
-    """One entry from CPUHISTORY_GET. Registers come back as a sparse
-    dict keyed by VICE register id; well-known IDs are exposed as
-    properties for ergonomic access. Only A/X/Y/SP/FLAGS/PC are
-    populated by the cpuhistory path; rasterline/cycle slots are
-    placeholders (0xFFFF) per monitor_binary_process_cpuhistory()."""
-
-    cycle: int
-    op: int  # opcode byte at PC
-    p1: int  # operand byte 1
-    p2: int  # operand byte 2
-    registers: dict[int, int]
-
-    # IDs are stable across VICE versions; values mirror monitor.h
-    # e_A=0, e_X=1, e_Y=2, e_PC=3, e_SP=4, e_FLAGS=5, e_Rasterline=8, e_Cycle=9.
-    @property
-    def a(self) -> int:
-        return self.registers.get(0, 0) & 0xFF
-
-    @property
-    def x(self) -> int:
-        return self.registers.get(1, 0) & 0xFF
-
-    @property
-    def y(self) -> int:
-        return self.registers.get(2, 0) & 0xFF
-
-    @property
-    def pc(self) -> int:
-        return self.registers.get(3, 0) & 0xFFFF
-
-    @property
-    def sp(self) -> int:
-        return self.registers.get(4, 0) & 0xFF
-
-    @property
-    def flags(self) -> int:
-        return self.registers.get(5, 0) & 0xFF
-
-
-@dataclass
-class TapResult:
-    keyarr: bytes  # 8 bytes — live matrix
-    custom: int  # bitmap: bit0=RESTORE1, bit1=RESTORE2, bit2=CAPS, bit3=4080
-    cia1_reads_total: int
-    cia1_reads_sampling: int
-    release_reason: int  # RELEASE_*
-    n_keys: int
-    frames_until_timeout: int
-
-
-class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attributes
+class BinMon(MonitorMixin):  # pylint: disable=too-many-public-methods,too-many-instance-attributes
     """Synchronous binmon client. One TCP socket per instance.
 
     ``connect`` pings the emulator, so the monitor is answering when it returns.
@@ -275,6 +106,7 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
 
         ``clock`` times the waits callers make between commands. Socket timeouts
         and connection retries always use the wall clock."""
+        super().__init__()
         self.host = host
         self.port = port
         self.on_event = on_event
@@ -285,8 +117,6 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         self._req_id = 0
         self._lock = threading.Lock()
         self._bank_map: Optional[dict[str, int]] = None
-        self._stops: dict[tuple, Checkpoint] = {}
-        self._register_names: dict[int, dict[str, int]] = {}
 
     # ---- lifecycle -----------------------------------------------------
 
@@ -309,8 +139,7 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         """Take ``sock`` as the connection, dropping what was known of the last one."""
         self._sock = sock
         self._rx.clear()
-        self._stops.clear()
-        self._register_names.clear()
+        self._forget()
         self._bank_map = None
 
     def connect(
@@ -643,22 +472,6 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
             p += 1 + body[p]
         return out
 
-    def register_names(self, memspace: int = MEMSPACE_MAIN) -> dict[str, int]:
-        """``{register name: id}`` of a memspace's CPU, asked once per connection."""
-        if memspace not in self._register_names:
-            self._register_names[memspace] = self.registers_available(memspace)
-        return self._register_names[memspace]
-
-    def registers(self, memspace: int = MEMSPACE_MAIN) -> dict[str, int]:
-        """``{register name: value}`` of a memspace's CPU."""
-        values = self.registers_get(memspace)
-        return {k: values[v] for k, v in self.register_names(memspace).items() if v in values}
-
-    def set_registers(self, memspace: int = MEMSPACE_MAIN, **values: int) -> None:
-        """Set registers by name (case-insensitive), e.g. ``pc=0x0500, a=0``."""
-        names = self.register_names(memspace)
-        self.registers_set({names[k.upper()]: v for k, v in values.items()}, memspace)
-
     def keyboard_feed(self, text: str | bytes) -> None:
         """KEYBOARD_FEED (0x72): put PETSCII text into the KERNAL keyboard buffer."""
         raw = text.encode("latin-1") if isinstance(text, str) else bytes(text)
@@ -716,6 +529,24 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
                 self._request(OPCODE.PING, b"", time.monotonic() + DEFAULT_TIMEOUT)
                 return None
 
+    def _run(self, timeout: float) -> tuple[list[Checkpoint], bool] | None:
+        """Resume and read to the next stop, as :meth:`_resume`, within ``timeout``
+        seconds of the monitor's clock.
+
+        Each wait for the stop lasts ``timeout`` wall seconds. One that passes is
+        taken up again while the clock moved during it and is short of the deadline,
+        so an emulator slower than its clock gets the budget in its own time."""
+        with self.halted():
+            now = self.clock.monotonic()
+            deadline = now + timeout
+            while True:
+                stop = self._resume(OPCODE.EXIT, b"", timeout)
+                if stop is not None:
+                    return stop
+                before, now = now, self.clock.monotonic()
+                if not before < now < deadline:
+                    return None
+
     def advance_instructions(
         self,
         count: int = 1,
@@ -726,12 +557,16 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         of the main CPU and return with it stopped after the last.
 
         Raises BinmonError when a JAM or a stop checkpoint ends the step early,
-        BinmonTimeout when it is not done in ``timeout`` seconds."""
+        BinmonTimeout when it is not done in ``timeout`` wall seconds; the step
+        is then abandoned one instruction on."""
         if not 1 <= count <= 0xFFFF:
             raise BinmonError(f"instruction count out of range: {count}")
         body = struct.pack("<BH", int(step_over_subroutines), count)
         stop = self._resume(OPCODE.ADVANCE_INSTRUCTIONS, body, timeout)
         if stop is None:
+            # VICE keeps the count it did not finish and would stop the next run
+            # where it ends, so a step of one instruction replaces it.
+            self._resume(OPCODE.ADVANCE_INSTRUCTIONS, struct.pack("<BH", 0, 1), DEFAULT_TIMEOUT)
             raise BinmonTimeout(f"advance_instructions({count}) timed out")
         hits, jam = stop
         if jam:
@@ -740,83 +575,14 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         if stops:
             raise BinmonError(f"advance_instructions: stopped by checkpoints {stops}")
 
-    def cycle(self, memspace: int = MEMSPACE_MAIN) -> int:
-        """The CPU clock at the start of the memspace's last executed instruction,
-        from its CPU history; 0 while that is empty."""
-        records = self.cpuhistory_get(1, memspace)
-        return records[-1].cycle if records else 0
-
-    def run_cycles(self, count: int, timeout: float = DEFAULT_TIMEOUT) -> None:
-        """Run the main CPU until :meth:`cycle` has advanced by at least ``count``.
-
-        Steps ``remaining // LONGEST_INSTRUCTION`` instructions at a time, each
-        bounded by ``timeout``, and leaves the CPU stopped. Needs CPU history.
-
-        Raises:
-            BinmonError: a JAM or a stop checkpoint ended a step.
-        """
-        with self.halted():
-            if not self.cpuhistory_get(1):
-                self.advance_instructions(1, timeout=timeout)
-                if not self.cpuhistory_get(1):
-                    raise BinmonError("run_cycles needs CPU history")
-            target = self.cycle() + count
-            while (left := target - self.cycle()) > 0:
-                steps = min(0xFFFF, max(1, left // LONGEST_INSTRUCTION))
-                self.advance_instructions(steps, timeout=timeout)
-
     def condition_set(self, checknum: int, expr: str | bytes) -> None:
         """CONDITION_SET (0x22): checkpoint ``checknum`` hits only where ``expr`` holds.
 
-        ``expr`` compares registers by name and numbers as ``$hh``. VICE reads a
-        main-CPU byte as ``@cpu:($c000)``, vagrant-moses as ``@($c000)``. A
+        ``expr`` compares registers by name and numbers as ``$hh``. A main-CPU byte
+        is ``@cpu:($c000)``. A
         watchpoint's condition is evaluated after the access."""
         body = struct.pack("<I", checknum & 0xFFFFFFFF) + _counted(expr)
         self.call(OPCODE.CONDITION_SET, body)
-
-    def stop_checkpoint(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        self,
-        start: int,
-        end: int | None = None,
-        op: int = CHECK_EXEC,
-        memspace: int = MEMSPACE_MAIN,
-        condition: str | None = None,
-    ) -> Checkpoint:
-        """The stop-on-hit checkpoint with these properties, cached for the connection.
-
-        It is installed disabled on first use, leaving the CPU stopped; arm it
-        with :meth:`enabled`. Reuse matters: a checkpoint set on a running
-        emulator is only installed at its next frame."""
-        key = (start, start if end is None else end, op, memspace, condition)
-        cp = self._stops.get(key)
-        if cp is None:
-            with self.halted():
-                cp = self.checkpoint_set(
-                    start, end, op, stop_when_hit=True, enabled=False, memspace=memspace
-                )
-                if condition is not None:
-                    try:
-                        self.condition_set(cp.checknum, condition)
-                    except BinmonError:
-                        self.checkpoint_delete(cp.checknum)
-                        raise
-                    cp = replace(cp, has_condition=True)
-            self._stops[key] = cp
-        return cp
-
-    @contextlib.contextmanager
-    def enabled(self, *checkpoints: Checkpoint) -> Iterator[None]:
-        """Enable ``checkpoints`` for the block and disable them after it,
-        leaving the CPU stopped both times."""
-        with self.halted():
-            for cp in checkpoints:
-                self.checkpoint_toggle(cp.checknum, True)
-        try:
-            yield
-        finally:
-            with self.halted():
-                for cp in checkpoints:
-                    self.checkpoint_toggle(cp.checknum, False)
 
     def wait_for_checkpoints(
         self, checknums: Iterable[int], timeout: float = DEFAULT_TIMEOUT
@@ -824,12 +590,13 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         """Resume to the next stop and return those of ``checknums`` hit there.
 
         The CPU is stopped on return and on every error. Raises BinmonTimeout when
-        nothing stopped it in ``timeout`` seconds, BinmonError when it stopped
+        nothing stopped it in ``timeout`` seconds of the monitor's clock, checked
+        every ``timeout`` wall seconds, BinmonError when it stopped
         without one of ``checknums`` (another checkpoint, a JAM)."""
         wanted = set(checknums)
         if not wanted:
             raise ValueError("at least one checkpoint required")
-        stop = self._resume(OPCODE.EXIT, b"", timeout)
+        stop = self._run(timeout)
         if stop is None:
             raise BinmonTimeout(f"wait_for_checkpoints({sorted(wanted)}) timed out")
         hits = wanted.intersection(cp.checknum for cp in stop[0])
@@ -837,43 +604,19 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
             raise BinmonError(f"checkpoints {sorted(wanted)} not hit: stopped elsewhere")
         return hits
 
-    def wait_for_checkpoint(self, checknum: int, timeout: float = DEFAULT_TIMEOUT) -> None:
-        """:meth:`wait_for_checkpoints` for one installed checkpoint."""
-        self.wait_for_checkpoints((checknum,), timeout)
-
     def run_until(
         self, target: int, memspace: int = MEMSPACE_MAIN, timeout: float = DEFAULT_TIMEOUT
     ) -> bool:
         """Resume until the CPU of ``memspace`` executes ``target``; whether it did.
 
-        False on any other stop or when ``timeout`` passes. The emulator is left
+        False on any other stop or when ``timeout`` passes on the monitor's clock,
+        as for :meth:`wait_for_checkpoints`. The emulator is left
         stopped either way. A drive stopped at ``target`` runs on to the main
         CPU's clock at the next command unless it loops there."""
         cp = self.stop_checkpoint(target, memspace=memspace)
         with self.enabled(cp):
-            stop = self._resume(OPCODE.EXIT, b"", timeout)
+            stop = self._run(timeout)
         return stop is not None and any(hit.checknum == cp.checknum for hit in stop[0])
-
-    def run_until_pc(
-        self, target: int, timeout: float = DEFAULT_TIMEOUT, condition: str | None = None
-    ) -> None:
-        """Resume the main CPU until it executes ``target``, and leave it stopped.
-
-        With ``condition`` (see :meth:`condition_set`) only an execution where it
-        holds stops the CPU. Without one, a CPU already stopped at ``target``
-        returns at once. Raises as :meth:`wait_for_checkpoints` does."""
-        if condition is None:
-            with self.halted():
-                if self.registers_get().get(REGISTER_IDS["PC"]) == target:
-                    return
-        cp = self.stop_checkpoint(target, condition=condition)
-        try:
-            with self.enabled(cp):
-                self.wait_for_checkpoints((cp.checknum,), timeout)
-        finally:
-            if condition is not None:
-                with self.halted():
-                    self.checkpoint_delete(cp.checknum)
 
     def autostart(self, path: bytes | str, run_after: bool = True, file_index: int = 0) -> None:
         """Autostart a disk/PRG image at runtime. path may be PETSCII bytes
@@ -904,30 +647,45 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
     # asid-vice fork adds opcode 0x78 specifically for this. See the
     # 'DRIVE_ATTACH' section of the asid-vice README.
 
-    def attach_drive(self, path: str, unit: int = 8, drive: int = 0) -> None:
-        """Attach a host-side disk image to (unit, drive). VICE detaches
-        any previously-attached image first, which closes open files and
-        flushes the BAM back to host disk — so a same-path call is also
-        the canonical way to flush after a guest-side save."""
-        self.call(OPCODE.DRIVE_ATTACH, bytes([unit, drive]) + _path_field(path, empty_ok=True))
+    def attach_drive(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        path: str,
+        unit: int = 8,
+        drive: int = 0,
+        wait: bool = False,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        """Attach a host-side disk image to (unit, drive), after VICE detaches and
+        so writes back the image that was there.
+
+        The drive cannot read the disk at once: with ``wait`` this returns after
+        :meth:`wait_for_disk`, the CPU stopped."""
+        body = bytes([unit, drive]) + _path_field(path, empty_ok=True)
+        if not wait:
+            self.call(OPCODE.DRIVE_ATTACH, body)
+            return
+        with self.halted():
+            self.call(OPCODE.DRIVE_ATTACH, body)
+            self.wait_for_disk(unit, timeout)
 
     def detach_drive(self, unit: int = 8, drive: int = 0) -> None:
         """Detach whatever image is currently on (unit, drive)."""
         body = bytes([unit, drive, 0])
         self.call(OPCODE.DRIVE_ATTACH, body)
 
-    def flush_drive(self, path: str, unit: int = 8, drive: int = 0) -> None:
-        """Force a flush of drive (unit, drive)'s in-memory state to the
-        host-side .d64 file at `path`. Implementation: re-attach the
-        same path. VICE's attach code detaches the existing image first,
-        which closes any open files and writes the BAM/dirent state
-        back to disk before the same image is re-opened.
+    def flush_drive(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        path: str,
+        unit: int = 8,
+        drive: int = 0,
+        wait: bool = False,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        """Write (unit, drive)'s image back to the host file ``path`` by attaching
+        it again, with ``wait`` as for :meth:`attach_drive`.
 
-        Also a useful hook for an external observer wanting a consistent
-        snapshot of the disk: between the implicit detach and the
-        re-attach no writer owns the file, so a `shutil.copy()` taken
-        in that window is guaranteed safe."""
-        self.attach_drive(path, unit=unit, drive=drive)
+        Between the detach and the attach no writer owns the file."""
+        self.attach_drive(path, unit, drive, wait, timeout)
 
     def save_snapshot(self, path: str, timeout: float = 30.0) -> None:
         """Save machine state without ROMs or disks at an emulator-side path."""
@@ -1024,67 +782,6 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
             n_keys=b[21],
             frames_until_timeout=struct.unpack("<H", b[22:24])[0],
         )
-
-    def tap(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        self,
-        keys: Iterable[MatrixKey],
-        mode: int = TAP_MODE_OBSERVED,
-        frames: int = 60,
-        timeout: float = DEFAULT_TIMEOUT,
-        advance: Callable[[], object] | None = None,
-    ) -> TapResult:
-        """Tap a chord of key names or ``(row, col)`` and return its result once released.
-
-        The emulator releases it at the first CIA1 read that sees it (observed
-        mode) or after ``frames``, so a stopped machine needs ``advance`` to run
-        it between looks. A chord still held after ``timeout`` is released and
-        raises StateTimeout."""
-        from .state import (  # pylint: disable=import-outside-toplevel,cyclic-import
-            StateTimeout,
-            wait_for_state,
-        )
-
-        self.keymatrix_tap(_matrix_keys(keys), mode, frames)
-        try:
-            return wait_for_state(
-                self,
-                self.keymatrix_get,
-                lambda result: result.release_reason != RELEASE_NONE,
-                timeout=timeout,
-                advance=advance,
-            )
-        except StateTimeout:
-            self.keymatrix_release_all()
-            raise
-
-    @contextlib.contextmanager
-    def pressed(self, *keys: MatrixKey) -> Iterator[None]:
-        """Hold ``keys`` (names or ``(row, col)``) down for the block."""
-        held = _matrix_keys(keys)
-        self.keymatrix_set((row, col, 1) for row, col in held)
-        try:
-            yield
-        finally:
-            self.keymatrix_set((row, col, 0) for row, col in held)
-
-    def type_text(  # pylint: disable=too-many-arguments,too-many-positional-arguments
-        self,
-        text: str,
-        mode: int = TAP_MODE_OBSERVED,
-        frames: int = 60,
-        timeout: float = DEFAULT_TIMEOUT,
-        advance: Callable[[], object] | None = None,
-    ) -> list[TapResult]:
-        """:meth:`tap` each chord of ``text`` (``keys.text_to_chords``) in turn.
-
-        ``advance`` also runs after each released chord, for a program that has
-        to see the keys up between two taps."""
-        results = []
-        for chord in text_to_chords(text):
-            results.append(self.tap(chord_to_keys(*chord), mode, frames, timeout, advance))
-            if advance is not None:
-                advance()
-        return results
 
     def screen_get(self) -> bytes:
         """Return the raw 4072-byte SCREEN_GET response body."""
@@ -1195,7 +892,7 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
     def checkpoint_delete(self, checknum: int) -> None:
         """CHECKPOINT_DELETE (0x13), forgetting a cached stop checkpoint too."""
         self.call(OPCODE.CHECKPOINT_DELETE, struct.pack("<I", checknum))
-        self._stops = {k: cp for k, cp in self._stops.items() if cp.checknum != checknum}
+        self._forget(checknum)
 
     def checkpoint_toggle(self, checknum: int, enabled: bool) -> None:
         self.call(OPCODE.CHECKPOINT_TOGGLE, struct.pack("<IB", checknum, int(enabled)))
@@ -1237,74 +934,3 @@ class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attri
         if len(resp.body) < 4:
             raise BinmonError("cpuhistory short response")
         return resp.body
-
-    def cpuhistory_get(
-        self, count: int = 256, memspace: int = MEMSPACE_MAIN
-    ) -> list[CpuHistoryRecord]:
-        """Return the last `count` instructions executed in `memspace`.
-
-        Body layout per monitor_binary_process_cpuhistory():
-          [0]    memspace (u8)
-          [1..4] count (u32 LE — server truncates to u16)
-
-        Response body:
-          [0..3] N records (u32 LE)
-          then N * (1 byte item_size + item_size payload):
-            payload[0..1]   register_block_count (u16 LE)
-            payload[2..]    each register: 1 byte item_size, 1 byte id,
-                            2 bytes LE value
-            (after register block) 8 bytes cycle (u64 LE), 1 byte
-            instruction_length (=4), then op, p1, p2, 0xff placeholder.
-        """
-        body = self.cpuhistory_raw(count, memspace)
-        n = struct.unpack("<I", body[:4])[0]
-        out: list[CpuHistoryRecord] = []
-        cur = 4
-        for _ in range(n):
-            if cur >= len(body):
-                raise BinmonError("cpuhistory truncated mid-record")
-            item_size = body[cur]
-            cur += 1
-            payload = body[cur : cur + item_size]
-            if len(payload) < item_size:
-                raise BinmonError("cpuhistory payload short")
-            cur += item_size
-
-            # Register block.
-            reg_count = struct.unpack("<H", payload[:2])[0]
-            p = 2
-            registers: dict[int, int] = {}
-            for _r in range(reg_count):
-                if p + 4 > len(payload):
-                    raise BinmonError("cpuhistory register block short")
-                rsz = payload[p]
-                rid = payload[p + 1]
-                rval = struct.unpack("<H", payload[p + 2 : p + 4])[0]
-                registers[rid] = rval
-                p += 1 + rsz  # rsz already includes id+value
-            # cycle (u64 LE)
-            if p + 8 > len(payload):
-                raise BinmonError("cpuhistory cycle field short")
-            cycle = struct.unpack("<Q", payload[p : p + 8])[0]
-            p += 8
-            # instruction_length + bytes
-            if p + 1 > len(payload):
-                raise BinmonError("cpuhistory inst_len missing")
-            inst_len = payload[p]
-            p += 1
-            if p + inst_len > len(payload):
-                raise BinmonError("cpuhistory inst bytes short")
-            op_b = payload[p] if inst_len > 0 else 0
-            p1 = payload[p + 1] if inst_len > 1 else 0
-            p2 = payload[p + 2] if inst_len > 2 else 0
-            # payload[p+3] = 0xff placeholder (third operand for non-6502)
-            out.append(
-                CpuHistoryRecord(
-                    cycle=cycle,
-                    op=op_b,
-                    p1=p1,
-                    p2=p2,
-                    registers=registers,
-                )
-            )
-        return out

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vice-driver"
-version = "0.14.1"
+version = "0.15.0"
 description = "Python automation framework for driving asid-vice (a binmon-extended C64 emulator) — protocol client, key matrix + chord typing, screen scrape, container management, code-coverage harness."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -38,7 +38,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-native = ["vagrant-moses[cpu,images]>=0.58.0"]
+native = ["vagrant-moses[cpu,images]>=0.63.0"]
 numpy = [
     "numpy>=1.26",
 ]
