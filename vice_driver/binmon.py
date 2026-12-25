@@ -18,10 +18,12 @@ import socket
 import struct
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 from typing import Callable, Iterable, Optional
 
 from .clock import Clock
+from .keys import chord_to_keys, lookup, text_to_chords
 
 log = logging.getLogger(__name__)
 
@@ -112,6 +114,17 @@ CHECKPOINT_INFO = 0x11
 
 ERR_OK = 0x00
 
+# Bound of one command's round trip, in wall-clock seconds.
+DEFAULT_TIMEOUT = 5.0
+
+# Cycles of the longest 6510 instruction, the undocumented read-modify-writes included.
+LONGEST_INSTRUCTION = 8
+
+# VICE monitor.h ids of the 6502 registers, for when REGISTERS_AVAILABLE is not asked.
+REGISTER_IDS = {"A": 0, "X": 1, "Y": 2, "PC": 3, "SP": 4, "FL": 5}
+
+MatrixKey = str | tuple[int, int]
+
 # RESOURCE_SET value types.
 RESOURCE_STRING = 0x00
 RESOURCE_INT = 0x01
@@ -137,6 +150,15 @@ def _path_field(path: str, empty_ok: bool) -> bytes:
 
 class BinmonError(RuntimeError):
     """Raised when the emulator returns a non-zero error code or framing breaks."""
+
+
+class BinmonTimeout(BinmonError, TimeoutError):
+    """The emulator did not answer, or a run did not stop, within its timeout."""
+
+
+def _matrix_keys(keys: Iterable[MatrixKey]) -> list[tuple[int, int]]:
+    """Matrix positions of ``keys``: ``vice_driver.keys`` names or ``(row, col)``."""
+    return [lookup(key) if isinstance(key, str) else (key[0], key[1]) for key in keys]
 
 
 @dataclass
@@ -233,16 +255,15 @@ class TapResult:
     frames_until_timeout: int
 
 
-class BinMon:
+class BinMon:  # pylint: disable=too-many-public-methods,too-many-instance-attributes
     """Synchronous binmon client. One TCP socket per instance.
 
-    Drains the initial STOPPED notification on connect and resumes the CPU
-    by sending EXIT once. After that, every call() matches its response by
-    request_id, so any unsolicited STOPPED/RESUMED/JAM that arrives between
-    calls is consumed and (optionally) reported via on_event.
+    ``connect`` pings the emulator, so the monitor is answering when it returns.
+    Every command matches its response by request id; the unsolicited
+    STOPPED/RESUMED/JAM and checkpoint events read on the way go to ``on_event``.
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         host: str = "127.0.0.1",
         port: int = 6502,
@@ -250,51 +271,68 @@ class BinMon:
         auto_resume: bool = True,
         clock: Clock = time,
     ):
-        """auto_resume: if True (default), every call() is followed by an
-        EXIT opcode to leave the CPU running. asid-vice halts the CPU for
-        every command, so without this the C64 makes no progress between
-        polls (the autostart never finishes etc.). Set False if you need
-        precise control over when the CPU runs (e.g. raster checkpoints).
+        """With ``auto_resume`` an EXIT follows every command, so the CPU runs between them.
 
-        clock: times the waits callers make between commands. Socket
-        timeouts and connection retries always use the wall clock."""
+        ``clock`` times the waits callers make between commands. Socket timeouts
+        and connection retries always use the wall clock."""
         self.host = host
         self.port = port
         self.on_event = on_event
         self.auto_resume = auto_resume
         self.clock = clock
         self._sock: Optional[socket.socket] = None
+        self._rx = bytearray()
         self._req_id = 0
         self._lock = threading.Lock()
         self._bank_map: Optional[dict[str, int]] = None
+        self._stops: dict[tuple, Checkpoint] = {}
+        self._register_names: dict[int, dict[str, int]] = {}
 
     # ---- lifecycle -----------------------------------------------------
 
-    def connect(self, timeout: float = 5.0, attempts: int = 50, retry_delay: float = 0.2) -> None:
-        """Open the socket. Retries on connection failure AND on early
-        close-by-peer — docker-proxy accepts on the host port before the
-        container's x64sc has bound inside, so the first few connects can
-        complete-then-immediately-close."""
-        last_err: Exception | None = None
-        for _ in range(attempts):
-            s: Optional[socket.socket] = None
+    @classmethod
+    def from_socket(
+        cls,
+        sock: socket.socket,
+        on_event: Optional[Callable[[BinmonResponse], None]] = None,
+        auto_resume: bool = True,
+        clock: Clock = time,
+    ) -> "BinMon":
+        """A client on an already connected socket, which it owns from here.
+
+        The other arguments are the constructor's; ``port`` is 0. No command is sent."""
+        client = cls(port=0, on_event=on_event, auto_resume=auto_resume, clock=clock)
+        client._adopt(sock)
+        return client
+
+    def _adopt(self, sock: Optional[socket.socket]) -> None:
+        """Take ``sock`` as the connection, dropping what was known of the last one."""
+        self._sock = sock
+        self._rx.clear()
+        self._stops.clear()
+        self._register_names.clear()
+        self._bank_map = None
+
+    def connect(
+        self, timeout: float = DEFAULT_TIMEOUT, attempts: int = 50, retry_delay: float = 0.2
+    ) -> None:
+        """Open the socket and ping the monitor, retrying until one answers.
+
+        Bounded by ``attempts * retry_delay`` seconds in all and ``timeout`` a try.
+        A refused, closed or silent connection is retried. The ping stops the
+        CPU, and resumes it if ``auto_resume`` is set."""
+        deadline = time.monotonic() + (attempts * retry_delay or timeout)
+        last: Exception | None = None
+        while (left := deadline - time.monotonic()) > 0:
             try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(timeout)
-                s.connect((self.host, self.port))
-                self._sock = s
-                self._drain_unsolicited(0.3)
+                self._adopt(socket.create_connection((self.host, self.port), min(timeout, left)))
+                self.call(OPCODE.PING, timeout=min(timeout, left))
                 return
-            except (OSError, BinmonError) as e:
-                last_err = e
-                if s is not None:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
-                self._sock = None
-                time.sleep(retry_delay)
-        raise BinmonError(f"could not connect to binmon at {self.host}:{self.port}: {last_err}")
+            except (OSError, BinmonError) as error:
+                last = error
+                self.close()
+                time.sleep(max(0.0, min(retry_delay, deadline - time.monotonic())))
+        raise BinmonError(f"could not connect to binmon at {self.host}:{self.port}: {last}")
 
     @property
     def connected(self) -> bool:
@@ -302,14 +340,15 @@ class BinMon:
         return self._sock is not None
 
     def close(self) -> None:
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            finally:
-                self._sock = None
+        """Close the socket; a no-op when there is none."""
+        sock = self._sock
+        self._adopt(None)
+        if sock is not None:
+            sock.close()
 
     def __enter__(self) -> "BinMon":
-        self.connect()
+        if not self.connected:
+            self.connect()
         return self
 
     def __exit__(self, *exc) -> None:
@@ -324,48 +363,79 @@ class BinMon:
         return self._req_id
 
     def _send(self, opcode: int, body: bytes, req_id: int) -> None:
-        assert self._sock is not None
-        header = struct.pack("<BBII B", STX, API_VERSION, len(body), req_id, opcode)
-        # struct format above produces 11 bytes (B+B+I+I+B); the space in the
-        # format string is ignored by struct.
+        assert self._sock is not None, "call connect() first"
+        header = struct.pack("<BBIIB", STX, API_VERSION, len(body), req_id, opcode)
         self._sock.sendall(header + body)
 
-    def _recv_exact(self, n: int) -> bytes:
-        assert self._sock is not None
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self._sock.recv(n - len(buf))
+    def _fill(self, size: int, deadline: Optional[float]) -> None:
+        """Receive until ``size`` bytes are buffered. Bytes read before a timeout
+        stay buffered, so a later read resumes the same frame."""
+        assert self._sock is not None, "call connect() first"
+        while len(self._rx) < size:
+            try:
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise socket.timeout("deadline passed")
+                    self._sock.settimeout(left)
+                chunk = self._sock.recv(max(size - len(self._rx), 65536))
+            except socket.timeout as error:
+                raise BinmonTimeout("no response from the emulator") from error
             if not chunk:
                 raise BinmonError("socket closed by emulator")
-            buf.extend(chunk)
-        return bytes(buf)
+            self._rx += chunk
 
-    def _read_response(self) -> BinmonResponse:
-        head = self._recv_exact(RESP_HEADER_LEN)
-        stx, ver, body_len, opcode, err, req_id = struct.unpack("<BBIBBI", head)
+    def _recv_exact(self, n: int, deadline: Optional[float] = None) -> bytes:
+        self._fill(n, deadline)
+        data = bytes(self._rx[:n])
+        del self._rx[:n]
+        return data
+
+    def _read_response(self, deadline: Optional[float] = None) -> BinmonResponse:
+        """The next whole frame, by ``deadline`` on the wall clock (None: the
+        socket's own timeout). Nothing is consumed until the frame is complete."""
+        self._fill(RESP_HEADER_LEN, deadline)
+        stx, ver, body_len, opcode, err, req_id = struct.unpack_from("<BBIBBI", self._rx)
         if stx != STX or ver != API_VERSION:
             raise BinmonError(f"bad framing: stx={stx:#x} ver={ver:#x}")
-        body = self._recv_exact(body_len) if body_len else b""
+        self._fill(RESP_HEADER_LEN + body_len, deadline)
+        body = self._recv_exact(RESP_HEADER_LEN + body_len)[RESP_HEADER_LEN:]
         return BinmonResponse(opcode=opcode, err=err, req_id=req_id, body=body)
 
-    def _drain_unsolicited(self, max_wait: float) -> None:
-        assert self._sock is not None
-        deadline = time.monotonic() + max_wait
-        old_to = self._sock.gettimeout()
-        try:
-            while time.monotonic() < deadline:
-                self._sock.settimeout(max(0.05, deadline - time.monotonic()))
-                try:
-                    resp = self._read_response()
-                except socket.timeout:
-                    return
-                if self.on_event is not None and resp.req_id == 0xFFFFFFFF:
-                    try:
-                        self.on_event(resp)
-                    except Exception:  # noqa: BLE001
-                        log.exception("on_event raised")
-        finally:
-            self._sock.settimeout(old_to)
+    def _event(self, resp: BinmonResponse) -> None:
+        """Hand an unsolicited event to ``on_event``."""
+        if self.on_event is not None and resp.req_id == EVENT_REQ_ID:
+            try:
+                self.on_event(resp)
+            except Exception:  # noqa: BLE001  pylint: disable=broad-exception-caught
+                log.exception("on_event raised")
+
+    def _request(self, opcode: int, body: bytes, deadline: float) -> BinmonResponse:
+        """Send one command and return its response; the caller holds the lock."""
+        req_id = self._next_req()
+        self._send(opcode, body, req_id)
+        while True:
+            try:
+                resp = self._read_response(deadline)
+            except BinmonTimeout as error:
+                raise BinmonTimeout(
+                    f"timeout waiting for response to opcode {opcode:#x}"
+                ) from error
+            if resp.req_id == req_id:
+                return resp
+            self._event(resp)
+
+    @contextlib.contextmanager
+    def _exchange(self) -> Iterator[None]:
+        """Hold the connection for a sequence of frames, then restore the socket timeout."""
+        with self._lock:
+            assert self._sock is not None, "call connect() first"
+            saved = self._sock.gettimeout()
+            try:
+                yield
+            finally:
+                if self._sock is not None:
+                    self._sock.settimeout(saved)
 
     # ---- public call interface -----------------------------------------
 
@@ -374,8 +444,10 @@ class BinMon:
         opcode: int,
         body: bytes = b"",
         require_ok: bool = True,
-        timeout: float = 5.0,
+        timeout: float = DEFAULT_TIMEOUT,
     ) -> BinmonResponse:
+        """Send a command and return its response, resuming the CPU after it if
+        ``auto_resume`` is set. Raises BinmonTimeout when no response comes."""
         return self._call_inner(opcode, body, require_ok, timeout, auto_resume=self.auto_resume)
 
     def call_keep_halted(
@@ -383,43 +455,22 @@ class BinMon:
         opcode: int,
         body: bytes = b"",
         require_ok: bool = True,
-        timeout: float = 5.0,
+        timeout: float = DEFAULT_TIMEOUT,
     ) -> BinmonResponse:
-        """Like call() but never sends a follow-up EXIT, regardless of
-        auto_resume. Use for the initial post-connect handshake or for
-        scripted breakpoint sequences."""
+        """Like call() but never sends a follow-up EXIT, regardless of auto_resume."""
         return self._call_inner(opcode, body, require_ok, timeout, auto_resume=False)
 
-    def halted(self):
-        """Context manager: temporarily disable auto-resume so subsequent
-        mem_set / registers_set calls leave the CPU halted between them.
+    @contextlib.contextmanager
+    def halted(self) -> Iterator[None]:
+        """Hold auto-resume off for the block, so its commands leave the CPU stopped."""
+        saved = self.auto_resume
+        self.auto_resume = False
+        try:
+            yield
+        finally:
+            self.auto_resume = saved
 
-        Required when scripting a multi-step inject-and-run flow, e.g.
-
-            bm.run_until_pc(LOOP_TOP)        # CPU halts here
-            with bm.halted():
-                bm.mem_set(0x0E44, b"\\x30")  # would otherwise resume CPU
-                bm.registers_set({0: 0x30})
-                bm.run_until_pc(LOOP_TOP)    # explicit resume + wait
-
-        Without this, every mem_set call sends an EXIT after the operation,
-        so the CPU runs for a few microseconds between each setup step
-        (long enough for an IRQ to fire and for the keyboard scanner to
-        rewrite $0E44 back to $FF, breaking the injection)."""
-        from contextlib import contextmanager
-
-        @contextmanager
-        def _hold():
-            saved = self.auto_resume
-            self.auto_resume = False
-            try:
-                yield
-            finally:
-                self.auto_resume = saved
-
-        return _hold()
-
-    def _call_inner(
+    def _call_inner(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         opcode: int,
         body: bytes,
@@ -427,46 +478,13 @@ class BinMon:
         timeout: float,
         auto_resume: bool,
     ) -> BinmonResponse:
-        with self._lock:
-            assert self._sock is not None, "call connect() first"
-            req_id = self._next_req()
-            old_to = self._sock.gettimeout()
-            self._sock.settimeout(timeout)
-            try:
-                self._send(opcode, body, req_id)
-                deadline = time.monotonic() + timeout
-                while True:
-                    if time.monotonic() > deadline:
-                        raise BinmonError(f"timeout waiting for response to opcode {opcode:#x}")
-                    resp = self._read_response()
-                    if resp.req_id == req_id:
-                        if require_ok and resp.err != ERR_OK:
-                            raise BinmonError(f"opcode {opcode:#x} returned err {resp.err:#x}")
-                        # Send EXIT (CPU resume) after each command unless this
-                        # call was itself EXIT (avoid infinite recursion) or the
-                        # caller asked to stay halted.
-                        if auto_resume and opcode != OPCODE.EXIT:
-                            exit_req = self._next_req()
-                            self._send(OPCODE.EXIT, b"", exit_req)
-                            # Drain the EXIT response (and any RESUMED event).
-                            ex_deadline = time.monotonic() + timeout
-                            while time.monotonic() < ex_deadline:
-                                ex = self._read_response()
-                                if ex.req_id == exit_req:
-                                    break
-                                if self.on_event is not None and ex.req_id == 0xFFFFFFFF:
-                                    try:
-                                        self.on_event(ex)
-                                    except Exception:  # noqa: BLE001
-                                        log.exception("on_event raised")
-                        return resp
-                    if self.on_event is not None and resp.req_id == 0xFFFFFFFF:
-                        try:
-                            self.on_event(resp)
-                        except Exception:  # noqa: BLE001
-                            log.exception("on_event raised")
-            finally:
-                self._sock.settimeout(old_to)
+        with self._exchange():
+            resp = self._request(opcode, body, time.monotonic() + timeout)
+            if require_ok and resp.err != ERR_OK:
+                raise BinmonError(f"opcode {opcode:#x} returned err {resp.err:#x}")
+            if auto_resume and opcode != OPCODE.EXIT:
+                self._request(OPCODE.EXIT, b"", time.monotonic() + timeout)
+            return resp
 
     # ---- wrappers ------------------------------------------------------
 
@@ -625,6 +643,22 @@ class BinMon:
             p += 1 + body[p]
         return out
 
+    def register_names(self, memspace: int = MEMSPACE_MAIN) -> dict[str, int]:
+        """``{register name: id}`` of a memspace's CPU, asked once per connection."""
+        if memspace not in self._register_names:
+            self._register_names[memspace] = self.registers_available(memspace)
+        return self._register_names[memspace]
+
+    def registers(self, memspace: int = MEMSPACE_MAIN) -> dict[str, int]:
+        """``{register name: value}`` of a memspace's CPU."""
+        values = self.registers_get(memspace)
+        return {k: values[v] for k, v in self.register_names(memspace).items() if v in values}
+
+    def set_registers(self, memspace: int = MEMSPACE_MAIN, **values: int) -> None:
+        """Set registers by name (case-insensitive), e.g. ``pc=0x0500, a=0``."""
+        names = self.register_names(memspace)
+        self.registers_set({names[k.upper()]: v for k, v in values.items()}, memspace)
+
     def keyboard_feed(self, text: str | bytes) -> None:
         """KEYBOARD_FEED (0x72): put PETSCII text into the KERNAL keyboard buffer."""
         raw = text.encode("latin-1") if isinstance(text, str) else bytes(text)
@@ -645,287 +679,201 @@ class BinMon:
         with contextlib.suppress(OSError, BinmonError):
             self.call_keep_halted(OPCODE.QUIT, require_ok=False)
 
-    # ---- single-shot execution helpers --------------------------------
+    # ---- execution -------------------------------------------------------
 
-    def advance_instructions(self, count: int = 1, step_over_subroutines: bool = False) -> None:
-        """ADVANCE_INSTRUCTIONS (0x71). Steps the CPU by `count` instructions
-        while keeping it halted (no auto-resume)."""
+    def _resume(
+        self, opcode: int, body: bytes, timeout: float
+    ) -> tuple[list[Checkpoint], bool] | None:
+        """Send a resuming command and read to the STOPPED or JAM that ends its run.
+
+        Returns the checkpoints hit and whether the CPU jammed, or None when
+        ``timeout`` passed first, the emulator then stopped with a PING. Events
+        before the acknowledgement belong to the stop that let the command in."""
+        with self._exchange():
+            req_id = self._next_req()
+            self._send(opcode, body, req_id)
+            deadline = time.monotonic() + timeout
+            acked = False
+            hits: list[Checkpoint] = []
+            try:
+                while True:
+                    resp = self._read_response(deadline)
+                    if resp.req_id == req_id:
+                        if resp.err != ERR_OK:
+                            raise BinmonError(f"opcode {opcode:#x} returned err {resp.err:#x}")
+                        acked = True
+                        continue
+                    self._event(resp)
+                    if not acked or resp.req_id != EVENT_REQ_ID:
+                        continue
+                    if resp.opcode == CHECKPOINT_INFO:
+                        info = self._parse_checkpoint_info(resp.body)
+                        if info.hit:
+                            hits.append(info)
+                    elif resp.opcode in (OPCODE.STOPPED, OPCODE.JAM):
+                        return hits, resp.opcode == OPCODE.JAM
+            except BinmonTimeout:
+                self._request(OPCODE.PING, b"", time.monotonic() + DEFAULT_TIMEOUT)
+                return None
+
+    def advance_instructions(
+        self,
+        count: int = 1,
+        step_over_subroutines: bool = False,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        """ADVANCE_INSTRUCTIONS (0x71): execute ``count`` (1..65535) instructions
+        of the main CPU and return with it stopped after the last.
+
+        Raises BinmonError when a JAM or a stop checkpoint ends the step early,
+        BinmonTimeout when it is not done in ``timeout`` seconds."""
+        if not 1 <= count <= 0xFFFF:
+            raise BinmonError(f"instruction count out of range: {count}")
         body = struct.pack("<BH", int(step_over_subroutines), count)
-        self._call_inner(
-            OPCODE.ADVANCE_INSTRUCTIONS,
-            body,
-            require_ok=True,
-            timeout=5.0,
-            auto_resume=False,
-        )
+        stop = self._resume(OPCODE.ADVANCE_INSTRUCTIONS, body, timeout)
+        if stop is None:
+            raise BinmonTimeout(f"advance_instructions({count}) timed out")
+        hits, jam = stop
+        if jam:
+            raise BinmonError("advance_instructions: CPU JAM")
+        stops = sorted(cp.checknum for cp in hits if cp.stop_when_hit)
+        if stops:
+            raise BinmonError(f"advance_instructions: stopped by checkpoints {stops}")
+
+    def cycle(self, memspace: int = MEMSPACE_MAIN) -> int:
+        """The CPU clock at the start of the memspace's last executed instruction,
+        from its CPU history; 0 while that is empty."""
+        records = self.cpuhistory_get(1, memspace)
+        return records[-1].cycle if records else 0
+
+    def run_cycles(self, count: int, timeout: float = DEFAULT_TIMEOUT) -> None:
+        """Run the main CPU until :meth:`cycle` has advanced by at least ``count``.
+
+        Steps ``remaining // LONGEST_INSTRUCTION`` instructions at a time, each
+        bounded by ``timeout``, and leaves the CPU stopped. Needs CPU history.
+
+        Raises:
+            BinmonError: a JAM or a stop checkpoint ended a step.
+        """
+        with self.halted():
+            if not self.cpuhistory_get(1):
+                self.advance_instructions(1, timeout=timeout)
+                if not self.cpuhistory_get(1):
+                    raise BinmonError("run_cycles needs CPU history")
+            target = self.cycle() + count
+            while (left := target - self.cycle()) > 0:
+                steps = min(0xFFFF, max(1, left // LONGEST_INSTRUCTION))
+                self.advance_instructions(steps, timeout=timeout)
 
     def condition_set(self, checknum: int, expr: str | bytes) -> None:
-        """Attach a VICE monitor condition to checkpoint `checknum` (CONDITION_SET
-        $22). The checkpoint then only stops/reports when `expr` evaluates true --
-        `expr` uses the same grammar as the text monitor's `condition` command
-        (registers by name, numbers as `$hh`/`0xhh`, memory as `@(addr)`), e.g.
-        ``@(0x09c0) == 0x90``. This is what lets a resume stop at EXACTLY a target
-        memory value instead of at every checkpoint hit."""
+        """CONDITION_SET (0x22): checkpoint ``checknum`` hits only where ``expr`` holds.
+
+        ``expr`` compares registers by name and numbers as ``$hh``. VICE reads a
+        main-CPU byte as ``@cpu:($c000)``, vagrant-moses as ``@($c000)``. A
+        watchpoint's condition is evaluated after the access."""
         body = struct.pack("<I", checknum & 0xFFFFFFFF) + _counted(expr)
         self.call(OPCODE.CONDITION_SET, body)
 
-    def _checkpoint_for(self, target: int, timeout: float) -> "Checkpoint":
-        """A cached, initially-disabled stop_when_hit checkpoint at ``target``."""
-        cache = getattr(self, "_cp_cache", None)
-        if cache is None:
-            cache = self._cp_cache = {}
-        cp = cache.get(target)
+    def stop_checkpoint(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        start: int,
+        end: int | None = None,
+        op: int = CHECK_EXEC,
+        memspace: int = MEMSPACE_MAIN,
+        condition: str | None = None,
+    ) -> Checkpoint:
+        """The stop-on-hit checkpoint with these properties, cached for the connection.
+
+        It is installed disabled on first use, leaving the CPU stopped; arm it
+        with :meth:`enabled`. Reuse matters: a checkpoint set on a running
+        emulator is only installed at its next frame."""
+        key = (start, start if end is None else end, op, memspace, condition)
+        cp = self._stops.get(key)
         if cp is None:
-            body = struct.pack(
-                "<HHBBBB B",
-                target & 0xFFFF,
-                target & 0xFFFF,
-                1,
-                0,
-                CHECK_EXEC,
-                0,  # stop_when_hit, enabled=0, op, temporary=0
-                MEMSPACE_MAIN,
-            )
-            resp = self._call_inner(
-                OPCODE.CHECKPOINT_SET,
-                body,
-                require_ok=True,
-                timeout=timeout,
-                auto_resume=False,
-            )
-            cp = cache[target] = self._parse_checkpoint_info(resp.body)
+            with self.halted():
+                cp = self.checkpoint_set(
+                    start, end, op, stop_when_hit=True, enabled=False, memspace=memspace
+                )
+                if condition is not None:
+                    try:
+                        self.condition_set(cp.checknum, condition)
+                    except BinmonError:
+                        self.checkpoint_delete(cp.checknum)
+                        raise
+                    cp = replace(cp, has_condition=True)
+            self._stops[key] = cp
         return cp
 
-    def _toggle_checkpoint(self, checknum: int, enabled: bool, timeout: float) -> None:
-        self._call_inner(
-            OPCODE.CHECKPOINT_TOGGLE,
-            struct.pack("<IB", checknum, 1 if enabled else 0),
-            require_ok=False,
-            timeout=timeout,
-            auto_resume=False,
-        )
+    @contextlib.contextmanager
+    def enabled(self, *checkpoints: Checkpoint) -> Iterator[None]:
+        """Enable ``checkpoints`` for the block and disable them after it,
+        leaving the CPU stopped both times."""
+        with self.halted():
+            for cp in checkpoints:
+                self.checkpoint_toggle(cp.checknum, True)
+        try:
+            yield
+        finally:
+            with self.halted():
+                for cp in checkpoints:
+                    self.checkpoint_toggle(cp.checknum, False)
 
-    def _resume_wait(
-        self, checknum: int, timeout: float, any_stop: bool = False
-    ) -> tuple[bool, bool, bool]:
-        """Resume the CPU and read events until checkpoint ``checknum``'s hit and the
-        STOPPED that follows it. With ``any_stop``, a STOPPED or JAM without that hit
-        ends the wait too. Returns ``(stopped, hit, exit_acked)``; ``stopped`` is
-        False when ``timeout`` passed first, the CPU then still running."""
-        stopped, hits, ack = self._resume_hits({checknum}, timeout, any_stop)
-        return stopped, bool(hits), ack
+    def wait_for_checkpoints(
+        self, checknums: Iterable[int], timeout: float = DEFAULT_TIMEOUT
+    ) -> set[int]:
+        """Resume to the next stop and return those of ``checknums`` hit there.
 
-    def _resume_hits(
-        self, wanted: set[int], timeout: float, any_stop: bool
-    ) -> tuple[bool, set[int], bool]:
-        with self._lock:
-            assert self._sock is not None, "call connect() first"
-            old_to = self._sock.gettimeout()
-            exit_req = self._next_req()
-            exit_acked = False
-            hits = set()
-            try:
-                self._send(OPCODE.EXIT, b"", exit_req)
-                deadline = time.monotonic() + timeout
-                while (left := deadline - time.monotonic()) > 0:
-                    self._sock.settimeout(left)
-                    resp = self._read_response()
-                    if resp.req_id == exit_req:
-                        exit_acked = True
-                    elif resp.req_id != EVENT_REQ_ID:
-                        continue
-                    elif resp.opcode == CHECKPOINT_INFO:
-                        if len(resp.body) >= 5 and resp.body[4]:
-                            number = struct.unpack_from("<I", resp.body)[0]
-                            if number in wanted:
-                                hits.add(number)
-                    elif resp.opcode == OPCODE.STOPPED and (hits or any_stop):
-                        return True, hits, exit_acked
-                    elif resp.opcode == OPCODE.JAM and any_stop:
-                        return True, set(), exit_acked
-            except socket.timeout:
-                pass
-            finally:
-                self._sock.settimeout(old_to)
-            return False, hits, exit_acked
-
-    def wait_for_checkpoints(self, checknums: Iterable[int], timeout: float = 5.0) -> set[int]:
-        """Resume to the first stop and return all requested checkpoint hits there."""
+        The CPU is stopped on return and on every error. Raises BinmonTimeout when
+        nothing stopped it in ``timeout`` seconds, BinmonError when it stopped
+        without one of ``checknums`` (another checkpoint, a JAM)."""
         wanted = set(checknums)
         if not wanted:
             raise ValueError("at least one checkpoint required")
-        stopped, hits, _ = self._resume_hits(wanted, timeout, any_stop=True)
-        if not stopped:
-            raise BinmonError(f"wait_for_checkpoints({sorted(wanted)}) timed out")
+        stop = self._resume(OPCODE.EXIT, b"", timeout)
+        if stop is None:
+            raise BinmonTimeout(f"wait_for_checkpoints({sorted(wanted)}) timed out")
+        hits = wanted.intersection(cp.checknum for cp in stop[0])
         if not hits:
             raise BinmonError(f"checkpoints {sorted(wanted)} not hit: stopped elsewhere")
         return hits
 
-    def wait_for_checkpoint(self, checknum: int, timeout: float = 5.0) -> None:
-        """Resume the CPU and wait for an ALREADY-INSTALLED stop_when_hit checkpoint.
+    def wait_for_checkpoint(self, checknum: int, timeout: float = DEFAULT_TIMEOUT) -> None:
+        """:meth:`wait_for_checkpoints` for one installed checkpoint."""
+        self.wait_for_checkpoints((checknum,), timeout)
 
-        Unlike run_until_pc this installs nothing: CHECKPOINT_SET delivered to a
-        RUNNING machine is only serviced at the next vsync poll
-        (monitor_check_binary, once per emulated frame), so a per-call install lands
-        on a host-timed frame boundary and can miss the frame it was meant to catch.
-        Reusing one checkpoint removes that lottery.
-        """
-        stopped, hit, _ = self._resume_wait(checknum, timeout)
-        if not stopped:
-            raise BinmonError(f"wait_for_checkpoint(#{checknum}) timed out (hit={hit})")
+    def run_until(
+        self, target: int, memspace: int = MEMSPACE_MAIN, timeout: float = DEFAULT_TIMEOUT
+    ) -> bool:
+        """Resume until the CPU of ``memspace`` executes ``target``; whether it did.
 
-    def run_until(self, target: int, memspace: int = MEMSPACE_MAIN, timeout: float = 5.0) -> bool:
-        """Resume until the CPU of ``memspace`` executes ``target``; True when its
-        checkpoint stopped the emulator there.
+        False on any other stop or when ``timeout`` passes. The emulator is left
+        stopped either way. A drive stopped at ``target`` runs on to the main
+        CPU's clock at the next command unless it loops there."""
+        cp = self.stop_checkpoint(target, memspace=memspace)
+        with self.enabled(cp):
+            stop = self._resume(OPCODE.EXIT, b"", timeout)
+        return stop is not None and any(hit.checknum == cp.checknum for hit in stop[0])
 
-        Installs a stop-on-hit exec checkpoint while halted, resumes, and waits
-        for the first stop. False on any other stop (another checkpoint, a JAM) or
-        when ``timeout`` passes, in which case the emulator is stopped with a PING.
-        The emulator is left halted and the checkpoint deleted either way.
+    def run_until_pc(
+        self, target: int, timeout: float = DEFAULT_TIMEOUT, condition: str | None = None
+    ) -> None:
+        """Resume the main CPU until it executes ``target``, and leave it stopped.
 
-        A drive CPU stopped at ``target`` lags the main CPU; the next command runs
-        the drives on to the main CPU's clock, so only a loop at ``target`` holds a
-        drive there."""
-        body = struct.pack(
-            "<HHBBBBB", target & 0xFFFF, target & 0xFFFF, 1, 1, CHECK_EXEC, 0, memspace & 0xFF
-        )
-        resp = self._call_inner(
-            OPCODE.CHECKPOINT_SET, body, require_ok=True, timeout=timeout, auto_resume=False
-        )
-        cp = self._parse_checkpoint_info(resp.body)
+        With ``condition`` (see :meth:`condition_set`) only an execution where it
+        holds stops the CPU. Without one, a CPU already stopped at ``target``
+        returns at once. Raises as :meth:`wait_for_checkpoints` does."""
+        if condition is None:
+            with self.halted():
+                if self.registers_get().get(REGISTER_IDS["PC"]) == target:
+                    return
+        cp = self.stop_checkpoint(target, condition=condition)
         try:
-            stopped, hit, _ = self._resume_wait(cp.checknum, timeout, any_stop=True)
-            if not stopped:
-                self.call_keep_halted(OPCODE.PING, timeout=timeout)
-            return stopped and hit
+            with self.enabled(cp):
+                self.wait_for_checkpoints((cp.checknum,), timeout)
         finally:
-            with contextlib.suppress(BinmonError):
-                self.call_keep_halted(
-                    OPCODE.CHECKPOINT_DELETE, struct.pack("<I", cp.checknum), require_ok=False
-                )
-
-    def run_until_pc(self, target: int, timeout: float = 5.0, condition: str | None = None) -> None:
-        """Resume CPU until execution reaches `target`. Implementation: set a
-        stop-on-hit checkpoint at target, EXIT, wait for the unsolicited
-        CHECKPOINT_INFO with hit=True, then delete the checkpoint.
-
-        Use after registers_set(PC=...) to "run one routine to completion".
-        Caller is responsible for arranging that PC will actually reach
-        target (typically: push fake return address, set PC to routine,
-        target = the dummy return-to-self instruction).
-
-        With `condition` (a VICE condition expression), the checkpoint stops
-        ONLY when the condition holds at `target` -- so the CPU runs through
-        every intermediate hit at full speed and halts exactly when the
-        condition is met (e.g. an angle register reaching its target notch).
-        The caller must guarantee the condition will eventually hold, else this
-        raises BinmonError on timeout.
-
-        Always installs the checkpoint without auto-resuming, so behaviour
-        is identical whether or not the caller is inside `bm.halted()`.
-
-        Fast-path: if the CPU is already halted at `target`, return
-        immediately without installing a checkpoint or resuming."""
-        # Fast-path: PC already at target (e.g. caller's previous
-        # run_until_pc() left us here). Avoids installing a checkpoint
-        # and waiting on an event that will never fire because CPU never
-        # leaves target. Skipped when a condition is set: being AT target
-        # does not imply the condition holds, so we must install and watch.
-        if condition is not None:
-            return self._run_until_pc_cond(target, condition, timeout)
-        try:
-            regs_now = self._call_inner(
-                OPCODE.REGISTERS_GET,
-                struct.pack("<B", MEMSPACE_MAIN),
-                require_ok=True,
-                timeout=timeout,
-                auto_resume=False,
-            )
-            # Parse PC out of the response (same shape as registers_get).
-            if len(regs_now.body) >= 2:
-                n = struct.unpack("<H", regs_now.body[:2])[0]
-                p = 2
-                for _ in range(n):
-                    sz = regs_now.body[p]
-                    rid = regs_now.body[p + 1]
-                    val = struct.unpack("<H", regs_now.body[p + 2 : p + 4])[0]
-                    if rid == 3 and val == target:
-                        return
-                    p += 1 + sz
-        except BinmonError:
-            pass
-
-        # Reuse one checkpoint per target, toggled while the CPU is HALTED.
-        # CHECKPOINT_SET delivered to a RUNNING machine is only serviced at the next
-        # vsync poll (monitor_check_binary), so a per-call install lands on a
-        # host-timed frame boundary and can miss the frame it was meant to catch.
-        cp = self._checkpoint_for(target, timeout)
-        self._toggle_checkpoint(cp.checknum, True, timeout)
-        try:
-            stopped, hit, exit_acked = self._resume_wait(cp.checknum, timeout)
-            if not stopped:
-                raise BinmonError(
-                    f"run_until_pc(${target:04X}) timed out (exit_acked={exit_acked}, hit={hit})"
-                )
-        finally:
-            # Disable rather than delete: the checkpoint is cached for reuse, and a
-            # live stop-on-hit would otherwise pre-empt every later wait.
-            try:
-                self._toggle_checkpoint(cp.checknum, False, 2.0)
-            except BinmonError:
-                pass
-
-    def _run_until_pc_cond(self, target: int, condition: str, timeout: float) -> None:
-        """run_until_pc with a VICE condition: install a NON-temporary stop-on-hit
-        checkpoint at `target`, attach `condition`, resume, and halt only when the
-        condition holds (the CPU runs through every condition-false hit at full
-        speed). Non-temporary because a condition-false hit must NOT retire the
-        checkpoint; the finally block deletes it."""
-        body = struct.pack(
-            "<HHBBBB B",
-            target & 0xFFFF,
-            target & 0xFFFF,
-            1,
-            1,
-            CHECK_EXEC,
-            0,  # stop_when_hit, enabled, op, temporary=0 (condition-gated)
-            MEMSPACE_MAIN,
-        )
-        resp = self._call_inner(
-            OPCODE.CHECKPOINT_SET,
-            body,
-            require_ok=True,
-            timeout=timeout,
-            auto_resume=False,
-        )
-        cp = self._parse_checkpoint_info(resp.body)
-        expr = condition.encode("ascii") if isinstance(condition, str) else condition
-        cond_body = struct.pack("<IB", cp.checknum & 0xFFFFFFFF, len(expr)) + expr
-        self._call_inner(
-            OPCODE.CONDITION_SET,
-            cond_body,
-            require_ok=True,
-            timeout=timeout,
-            auto_resume=False,
-        )
-        try:
-            stopped, hit, exit_acked = self._resume_wait(cp.checknum, timeout)
-            if not stopped:
-                raise BinmonError(
-                    f"run_until_pc(${target:04X} if {condition!r}) timed out "
-                    f"(exit_acked={exit_acked}, hit={hit})"
-                )
-        finally:
-            try:
-                self._call_inner(
-                    OPCODE.CHECKPOINT_DELETE,
-                    struct.pack("<I", cp.checknum),
-                    require_ok=False,
-                    timeout=2.0,
-                    auto_resume=False,
-                )
-            except BinmonError:
-                pass
+            if condition is not None:
+                with self.halted():
+                    self.checkpoint_delete(cp.checknum)
 
     def autostart(self, path: bytes | str, run_after: bool = True, file_index: int = 0) -> None:
         """Autostart a disk/PRG image at runtime. path may be PETSCII bytes
@@ -1077,6 +1025,66 @@ class BinMon:
             frames_until_timeout=struct.unpack("<H", b[22:24])[0],
         )
 
+    def tap(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        keys: Iterable[MatrixKey],
+        mode: int = TAP_MODE_OBSERVED,
+        frames: int = 60,
+        timeout: float = DEFAULT_TIMEOUT,
+        advance: Callable[[], object] | None = None,
+    ) -> TapResult:
+        """Tap a chord of key names or ``(row, col)`` and return its result once released.
+
+        The emulator releases it at the first CIA1 read that sees it (observed
+        mode) or after ``frames``. A stopped machine needs ``advance`` to run it
+        between looks. A chord still held after ``timeout`` raises StateTimeout."""
+        from .state import (  # pylint: disable=import-outside-toplevel,cyclic-import
+            StateTimeout,
+            wait_for_state,
+        )
+
+        self.keymatrix_tap(_matrix_keys(keys), mode, frames)
+        try:
+            return wait_for_state(
+                self,
+                self.keymatrix_get,
+                lambda result: result.release_reason != RELEASE_NONE,
+                timeout=timeout,
+                advance=advance,
+            )
+        except StateTimeout:
+            self.keymatrix_release_all()
+            raise
+
+    @contextlib.contextmanager
+    def pressed(self, *keys: MatrixKey) -> Iterator[None]:
+        """Hold ``keys`` (names or ``(row, col)``) down for the block."""
+        held = _matrix_keys(keys)
+        self.keymatrix_set((row, col, 1) for row, col in held)
+        try:
+            yield
+        finally:
+            self.keymatrix_set((row, col, 0) for row, col in held)
+
+    def type_text(  # pylint: disable=too-many-arguments,too-many-positional-arguments
+        self,
+        text: str,
+        mode: int = TAP_MODE_OBSERVED,
+        frames: int = 60,
+        timeout: float = DEFAULT_TIMEOUT,
+        advance: Callable[[], object] | None = None,
+    ) -> list[TapResult]:
+        """:meth:`tap` each chord of ``text`` (``keys.text_to_chords``) in turn.
+
+        ``advance`` also runs after each released chord, for a program that has
+        to see the keys up between two taps."""
+        results = []
+        for chord in text_to_chords(text):
+            results.append(self.tap(chord_to_keys(*chord), mode, frames, timeout, advance))
+            if advance is not None:
+                advance()
+        return results
+
     def screen_get(self) -> bytes:
         """Return the raw 4072-byte SCREEN_GET response body."""
         resp = self.call(OPCODE.SCREEN_GET)
@@ -1184,48 +1192,36 @@ class BinMon:
         return self._parse_checkpoint_info(resp.body)
 
     def checkpoint_delete(self, checknum: int) -> None:
+        """CHECKPOINT_DELETE (0x13), forgetting a cached stop checkpoint too."""
         self.call(OPCODE.CHECKPOINT_DELETE, struct.pack("<I", checknum))
+        self._stops = {k: cp for k, cp in self._stops.items() if cp.checknum != checknum}
 
     def checkpoint_toggle(self, checknum: int, enabled: bool) -> None:
         self.call(OPCODE.CHECKPOINT_TOGGLE, struct.pack("<IB", checknum, int(enabled)))
 
-    def checkpoint_list(self) -> list[Checkpoint]:
-        """Issue CHECKPOINT_LIST. The server replies with one
-        CHECKPOINT_INFO per existing checkpoint and ONE final
-        CHECKPOINT_LIST response. We collect the infos that share our
-        request_id, then accept the LIST as the terminator."""
-        with self._lock:
-            assert self._sock is not None, "call connect() first"
+    def checkpoint_list(self, timeout: float = DEFAULT_TIMEOUT) -> list[Checkpoint]:
+        """CHECKPOINT_LIST (0x14): every checkpoint. The emulator sends one
+        CHECKPOINT_INFO each under the request's id, then the list response."""
+        with self._exchange():
             req_id = self._next_req()
             self._send(OPCODE.CHECKPOINT_LIST, b"", req_id)
+            deadline = time.monotonic() + timeout
             checkpoints: list[Checkpoint] = []
-            old_to = self._sock.gettimeout()
-            self._sock.settimeout(5.0)
-            try:
-                while True:
-                    resp = self._read_response()
-                    if resp.req_id != req_id:
-                        if self.on_event is not None and resp.req_id == 0xFFFFFFFF:
-                            try:
-                                self.on_event(resp)
-                            except Exception:  # noqa: BLE001
-                                log.exception("on_event raised")
-                        continue
-                    if resp.opcode == 0x11:  # CHECKPOINT_INFO
-                        checkpoints.append(self._parse_checkpoint_info(resp.body))
-                        continue
-                    if resp.opcode == 0x14:  # CHECKPOINT_LIST terminator
-                        if self.auto_resume:
-                            exit_req = self._next_req()
-                            self._send(OPCODE.EXIT, b"", exit_req)
-                            while True:
-                                ex = self._read_response()
-                                if ex.req_id == exit_req:
-                                    break
-                        return checkpoints
+            while True:
+                try:
+                    resp = self._read_response(deadline)
+                except BinmonTimeout as error:
+                    raise BinmonTimeout("timeout waiting for the checkpoint list") from error
+                if resp.req_id != req_id:
+                    self._event(resp)
+                elif resp.opcode == CHECKPOINT_INFO:
+                    checkpoints.append(self._parse_checkpoint_info(resp.body))
+                elif resp.opcode == OPCODE.CHECKPOINT_LIST:
+                    if self.auto_resume:
+                        self._request(OPCODE.EXIT, b"", time.monotonic() + timeout)
+                    return checkpoints
+                else:
                     raise BinmonError(f"unexpected opcode {resp.opcode:#x} in checkpoint_list")
-            finally:
-                self._sock.settimeout(old_to)
 
     # ---- cpuhistory (CPUHISTORY_GET, opcode 0x86) ----------------------
 

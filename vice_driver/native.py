@@ -51,8 +51,7 @@ def native_monitor(
 
     with local, ThreadPoolExecutor(max_workers=1) as pool:
         worker = pool.submit(serve)
-        client = BinMon(port=0, auto_resume=auto_resume)
-        client._sock = local  # pylint: disable=protected-access
+        client = BinMon.from_socket(local, auto_resume=auto_resume)
         try:
             client.call_keep_halted(OPCODE.PING)
             for unit, path in images.items():

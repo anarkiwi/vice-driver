@@ -14,7 +14,7 @@ try:
 except ImportError as exc:
     raise ImportError("vice_driver.history needs numpy: pip install 'vice-driver[numpy]'") from exc
 
-from .binmon import HISTORY_MAX, MEMSPACE_MAIN, BinmonError
+from .binmon import HISTORY_MAX, MEMSPACE_MAIN, REGISTER_IDS, BinmonError
 
 if TYPE_CHECKING:
     from .binmon import BinMon
@@ -48,9 +48,6 @@ HISTORY_DTYPE = np.dtype(
 
 # VICE register names (REGISTERS_AVAILABLE) of each HISTORY_DTYPE register field.
 HISTORY_FIELDS = {"PC": "pc", "A": "a", "X": "x", "Y": "y", "SP": "sp", "FL": "fl"}
-
-# The 6502 register ids of VICE's monitor.h, for when no names are given.
-REGISTER_IDS = {"A": 0, "X": 1, "Y": 2, "PC": 3, "SP": 4, "FL": 5}
 
 # Absolute-addressed loads and stores of each register (abs, abs,X, abs,Y).
 LOADS = {"a": (0xAD, 0xBD, 0xB9), "x": (0xAE, 0xBE), "y": (0xAC, 0xBC)}
