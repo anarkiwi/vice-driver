@@ -81,6 +81,11 @@ jobs:
           python-version: "3.12"
       - name: Install package + dev extras
         run: pip install -e ".[dev]"
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/pysayme
+          key: pysayme-${{ runner.os }}-${{ hashFiles('pyproject.toml') }}
+          restore-keys: pysayme-${{ runner.os }}-
       - name: pysayme
         run: pysayme check --behaviour
 
