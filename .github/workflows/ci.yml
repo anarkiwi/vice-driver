@@ -102,3 +102,13 @@ jobs:
         run: docker pull anarkiwi/asid-vice:latest
       - name: Emulator tests in Docker
         run: pytest -m docker tests/integration --no-cov
+
+  ci:
+    if: always()
+    needs: [unit-tests, lint, black, typecheck, pysayme, docker-vice]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
