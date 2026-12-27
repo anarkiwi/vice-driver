@@ -44,7 +44,7 @@ numpy = [
 ]
 dev = [
     "numpy>=1.26",
-    "pysayme>=0.11",
+    "pysayme>=0.15",
     "pytest>=7.4",
     "pytest-cov>=4.0",
     "pytest-xdist>=3",
@@ -114,3 +114,6 @@ target-version = ["py312"]
 
 [tool.pysayme]
 roots = ["vice_driver", "tests"]
+strict-roots = true
+strict-reasons = true
+vectorize = true
