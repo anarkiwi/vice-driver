@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, Protocol
 
+from retrochipformat.petscii import SCREEN, ascii_table
+
 from .state import wait_for_state
 
 if TYPE_CHECKING:
@@ -165,40 +167,20 @@ def wait_for_screen(
 # ---- screen-code → ASCII -------------------------------------------------
 
 
+_ASCII = {
+    CHARSET_ROM_UPPER: ascii_table(SCREEN["upper"]),
+    CHARSET_ROM_LOWER: ascii_table(SCREEN["lower"]),
+}
+
+
 def screencode_to_ascii(code: int, charset_kind: int = CHARSET_ROM_UPPER) -> str:
     """Map a single C64 screen code to a printable ASCII char.
 
-    Reverse video (high bit set) is folded onto the low 7 bits. Codes with
-    no clean ASCII equivalent (line graphics, blocks, …) become '.'.
-
-    The mapping differs slightly between the upper/graphics ROM and the
-    upper/lower ROM:
-      - upper/graphics (kind 0): 1..26 = A..Z
-      - upper/lower   (kind 1): 1..26 = a..z; 65..90 = A..Z (shifted)
+    Reversed codes read as plain ones. The pound sign and arrows are the ASCII in their
+    places, and a character with none is '.'. A custom character set reads as the
+    upper/graphics one.
     """
-    c = code & 0x7F  # ignore reverse-video bit
-    if c == 0:
-        return "@"
-    if 1 <= c <= 26:
-        if charset_kind == CHARSET_ROM_LOWER:
-            return chr(ord("a") + c - 1)
-        return chr(ord("A") + c - 1)
-    if c == 27:
-        return "["
-    if c == 28:
-        return "\\"  # POUND-symbol slot — closest ASCII
-    if c == 29:
-        return "]"
-    if c == 30:
-        return "^"
-    if c == 31:
-        return "_"
-    if 32 <= c <= 63:
-        # space, !, ", #, $, %, &, ', (, ), *, +, ',', -, ., /, 0..9, :, ;, <, =, >, ?
-        return chr(c)
-    if charset_kind == CHARSET_ROM_LOWER and 65 <= c <= 90:
-        return chr(c)  # shifted upper-case in lowercase ROM
-    return "."
+    return _ASCII.get(charset_kind, _ASCII[CHARSET_ROM_UPPER])[code & 0xFF]
 
 
 def hex_grid(snap: ScreenSnapshot) -> Iterator[str]:
